@@ -40,6 +40,22 @@ static _Atomic uint8_t bsp_fdcan_tx_fault_reported;
 // ==================== 内部辅助函数 ====================
 
 /**
+ * @brief 进入极短关中断临界区（RTOS 无关，调度器启动前后均可安全使用）
+ */
+static uint32_t BSP_FDCAN_enter_critical(void) {
+  const uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+  return primask;
+}
+
+/**
+ * @brief 退出关中断临界区，恢复原 PRIMASK 状态
+ */
+static void BSP_FDCAN_exit_critical(uint32_t primask) {
+  __set_PRIMASK(primask);
+}
+
+/**
  * @brief 硬件外设基址 → 逻辑 FDCAN ID
  */
 BSP_FDCAN_t BSP_FDCAN_get_id(const FDCAN_GlobalTypeDef* addr) {
@@ -358,10 +374,10 @@ static uint32_t BSP_FDCAN_build_notification_mask(
       FDCAN_IT_BUS_OFF | FDCAN_IT_ERROR_PASSIVE | FDCAN_IT_ERROR_WARNING;
 
   if (fdcan_handle->Init.RxFifo0ElmtsNbr > 0U) {
-    mask |= FDCAN_IT_RX_FIFO0_NEW_MESSAGE;
+    mask |= FDCAN_IT_RX_FIFO0_NEW_MESSAGE | FDCAN_IT_RX_FIFO0_MESSAGE_LOST;
   }
   if (fdcan_handle->Init.RxFifo1ElmtsNbr > 0U) {
-    mask |= FDCAN_IT_RX_FIFO1_NEW_MESSAGE;
+    mask |= FDCAN_IT_RX_FIFO1_NEW_MESSAGE | FDCAN_IT_RX_FIFO1_MESSAGE_LOST;
   }
   return mask;
 }
@@ -475,10 +491,6 @@ static err_t BSP_FDCAN_send_frame_hw(FDCAN_HandleTypeDef* fdcan_handle,
   }
 #endif
 
-  if (HAL_FDCAN_GetTxFifoFreeLevel(fdcan_handle) == 0U) {
-    return BUSY;
-  }
-
   FDCAN_TxHeaderTypeDef tx_header = {0};
   tx_header.Identifier = frame->id_;
   tx_header.IdType = frame->id_type_;
@@ -490,23 +502,32 @@ static err_t BSP_FDCAN_send_frame_hw(FDCAN_HandleTypeDef* fdcan_handle,
   tx_header.TxEventFifoControl = FDCAN_NO_TX_EVENTS;
   tx_header.MessageMarker = 0U;
 
-  /* 当需要补零对齐（非阶梯 FD 长度）或无数据指针时使用零初始化局部缓冲，
-   * 避免 HAL 按 wire_bytes 拷贝时越界读取调用方缓冲区。 */
+  /* HAL FDCAN_CopyMessageToRAM 始终按 4 字节步长读取载荷；当需要补零对齐
+   * （非 4 字节对齐 Classic 帧、非阶梯 FD 长度、0 字节或远程帧）时使用零初始化
+   * 局部缓冲，避免 HAL 越界读取调用方缓冲区。 */
   uint8_t padded_buf[BSP_FDCAN_DATA_SIZE];
+  const uint8_t aligned_bytes = (uint8_t)((wire_bytes + 3U) & ~3U);
   const uint8_t* tx_ptr = frame->data_;
   if ((frame->frame_type_ == FDCAN_REMOTE_FRAME) || (frame->size_ == 0U) ||
-      (wire_bytes != frame->size_)) {
-    memset(padded_buf, 0, wire_bytes);
+      (aligned_bytes != frame->size_)) {
+    memset(padded_buf, 0, aligned_bytes);
     if ((frame->frame_type_ == FDCAN_DATA_FRAME) && (frame->size_ > 0U)) {
       memcpy(padded_buf, frame->data_, frame->size_);
     }
     tx_ptr = padded_buf;
   }
 
-  return (HAL_FDCAN_AddMessageToTxFifoQ(fdcan_handle, &tx_header, tx_ptr) ==
-          HAL_OK)
-             ? OK
-             : FAILED;
+  /* 临界区保护 TX FIFO 空位查询与 PutIndex 写入，防止多任务并发发送写坏同一槽位。 */
+  const uint32_t primask = BSP_FDCAN_enter_critical();
+  err_t result = OK;
+  if (HAL_FDCAN_GetTxFifoFreeLevel(fdcan_handle) == 0U) {
+    result = BUSY;
+  } else if (HAL_FDCAN_AddMessageToTxFifoQ(fdcan_handle, &tx_header, tx_ptr) !=
+             HAL_OK) {
+    result = FAILED;
+  }
+  BSP_FDCAN_exit_critical(primask);
+  return result;
 }
 
 // ==================== 对象初始化与订阅 ====================
@@ -524,6 +545,11 @@ err_t STM32FDCAN_Init(STM32FDCAN_t* self, FDCAN_HandleTypeDef* fdcan_handle) {
   if ((fdcan_handle == NULL) || (fdcan_handle->Instance == NULL)) {
     self->last_error_ = PTR_NULL;
     LOG_ERROR("FDCAN", "初始化失败：HAL句柄无效");
+    return self->last_error_;
+  }
+  if (fdcan_handle->State == HAL_FDCAN_STATE_RESET) {
+    self->last_error_ = INIT_ERR;
+    LOG_ERROR("FDCAN", "初始化失败：HAL FDCAN 尚未完成 MX_FDCANx_Init");
     return self->last_error_;
   }
 
@@ -553,6 +579,8 @@ err_t STM32FDCAN_Init(STM32FDCAN_t* self, FDCAN_HandleTypeDef* fdcan_handle) {
   memset(self->subscribers_, 0, sizeof(self->subscribers_));
   self->subscriber_count_ = 0U;
   self->started_ = false;
+  self->rx_last_error_ = OK;
+  self->rx_fifo_lost_count_ = 0U;
   self->bus_off_count_ = 0U;
   self->error_irq_count_ = 0U;
   stm32_fdcan_map[id] = self;
@@ -809,11 +837,12 @@ err_t STM32FDCAN_SetConfig(STM32FDCAN_t* self, const BSP_FDCAN_Config_t* cfg) {
     return self->last_error_;
   }
   if (((bt->prop_seg_ != 0U) || (bt->phase_seg1_ != 0U)) &&
-      ((ntseg1 < 1U) || (ntseg1 > (nt1_fmax + 1U)))) {
+      ((ntseg1 < 2U) || (ntseg1 > (nt1_fmax + 1U)))) {
     self->last_error_ = ARG_ERR;
     return self->last_error_;
   }
-  if ((bt->phase_seg2_ != 0U) && (bt->phase_seg2_ > (nt2_fmax + 1U))) {
+  if ((bt->phase_seg2_ != 0U) &&
+      ((bt->phase_seg2_ < 2U) || (bt->phase_seg2_ > (nt2_fmax + 1U)))) {
     self->last_error_ = ARG_ERR;
     return self->last_error_;
   }
@@ -1063,9 +1092,6 @@ err_t STM32FDCAN_SendFrame(STM32FDCAN_t* self,
                                   (uint8_t)~fault_bit, memory_order_relaxed);
       }
     }
-    LOG_DEBUG("FDCAN", "FDCAN%u 发送已提交 帧ID=0x%X 长度=%u字节 FD=%u",
-              fdcan_number, (unsigned)frame->id_, (unsigned)frame->size_,
-              (unsigned)(frame->fd_format_ == FDCAN_FD_CAN ? 1U : 0U));
   } else if (!valid_id ||
              ((atomic_load_explicit(&bsp_fdcan_tx_fault_reported,
                                     memory_order_relaxed) &
@@ -1173,15 +1199,15 @@ void STM32FDCAN_HandleRxFrame(STM32FDCAN_t* self,
     return;
   }
   if (frame == NULL) {
-    self->last_error_ = PTR_NULL;
+    self->rx_last_error_ = PTR_NULL;
     return;
   }
   if (frame->size_ > BSP_FDCAN_DATA_SIZE) {
-    self->last_error_ = OUT_OF_RANGE;
+    self->rx_last_error_ = OUT_OF_RANGE;
     return;
   }
 
-  self->last_error_ = OK;
+  self->rx_last_error_ = OK;
   for (uint8_t index = 0U; index < self->subscriber_count_; ++index) {
     STM32FDCAN_RxSubscriber_t* subscriber = &self->subscribers_[index];
     subscriber->callback_(self, frame, subscriber->context_);
@@ -1269,13 +1295,13 @@ static void BSP_FDCAN_RX_ISR_Handler(FDCAN_HandleTypeDef* fdcan_handle,
 
     if (HAL_FDCAN_GetRxMessage(fdcan_handle, fifo, &rx_header, frame.data_) !=
         HAL_OK) {
-      self->last_error_ = FAILED;
+      self->rx_last_error_ = FAILED;
       return;
     }
 
     uint8_t bytes = 0U;
     if (!BSP_FDCAN_dlc_to_bytes(rx_header.DataLength, &bytes)) {
-      self->last_error_ = OUT_OF_RANGE;
+      self->rx_last_error_ = OUT_OF_RANGE;
       continue;
     }
     if ((rx_header.FDFormat == FDCAN_CLASSIC_CAN) &&
@@ -1302,6 +1328,13 @@ static void BSP_FDCAN_RX_ISR_Handler(FDCAN_HandleTypeDef* fdcan_handle,
 
 void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef* hfdcan,
                                uint32_t RxFifo0ITs) {
+  if ((RxFifo0ITs & FDCAN_IT_RX_FIFO0_MESSAGE_LOST) != 0U) {
+    STM32FDCAN_t* self = BSP_FDCAN_get_object(hfdcan);
+    if (self != NULL) {
+      self->rx_fifo_lost_count_ += 1U;
+      self->rx_last_error_ = FULL;
+    }
+  }
   if ((RxFifo0ITs & FDCAN_IT_RX_FIFO0_NEW_MESSAGE) != 0U) {
     BSP_FDCAN_RX_ISR_Handler(hfdcan, FDCAN_RX_FIFO0);
   }
@@ -1309,6 +1342,13 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef* hfdcan,
 
 void HAL_FDCAN_RxFifo1Callback(FDCAN_HandleTypeDef* hfdcan,
                                uint32_t RxFifo1ITs) {
+  if ((RxFifo1ITs & FDCAN_IT_RX_FIFO1_MESSAGE_LOST) != 0U) {
+    STM32FDCAN_t* self = BSP_FDCAN_get_object(hfdcan);
+    if (self != NULL) {
+      self->rx_fifo_lost_count_ += 1U;
+      self->rx_last_error_ = FULL;
+    }
+  }
   if ((RxFifo1ITs & FDCAN_IT_RX_FIFO1_NEW_MESSAGE) != 0U) {
     BSP_FDCAN_RX_ISR_Handler(hfdcan, FDCAN_RX_FIFO1);
   }

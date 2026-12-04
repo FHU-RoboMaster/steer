@@ -67,7 +67,7 @@ static void chassis_log_motor_failure(uint8_t motor_index,
 #endif
 }
 
-/** 两种运动模式共用故障检查，保留实际错误码，每次仅执行一次控制调用。 */
+/** 两种运动模式共用故障检查：瞬态 CAN 发送拥塞/失败允许下周期重试，仅对编程/状态错误触发 VERIFY。 */
 static void chassis_apply_speed(uint8_t motor_index, const char *operation) {
   const float target_rpm = motor_target_speed[motor_index];
   const float feedforward = torque_ff_current[motor_index];
@@ -77,6 +77,9 @@ static void chassis_apply_speed(uint8_t motor_index, const char *operation) {
                                      target_rpm, feedforward)
           : ARG_ERR;
   if (result != OK) {
+    if ((result == BUSY) || (result == FAILED)) {
+      return;
+    }
     chassis_log_motor_failure(motor_index, operation, result, target_rpm,
                               feedforward);
     VERIFY(result == OK);
@@ -205,6 +208,7 @@ pid_device_t *chassis_get_pid_device(uint8_t motor_index) {
 }
 
 static void chassis_stop(void) {
+  static err_t last_stop_err = OK;
   chassis_control_state_.command.vx = 0.0f;
   chassis_control_state_.command.vy = 0.0f;
   chassis_control_state_.command.wz = 0.0f;
@@ -212,9 +216,14 @@ static void chassis_stop(void) {
   /* 使用 zero_and_flush 安全停机（推荐的停机方式） */
   const err_t result =
       dj_motor_zero_and_flush(&chassis_bus, DJ_MOTOR_GROUP_200);
-  if (result != OK) {
-    LOG_FATAL("底盘计算", "CAN2 发送停机零电流失败 group=0x200 err=%d",
-              (int)result);
+  if (result != last_stop_err) {
+    if (result != OK) {
+      LOG_WARN("底盘计算", "CAN2 发送停机零电流失败 group=0x200 err=%d",
+               (int)result);
+    }
+    last_stop_err = result;
+  }
+  if ((result != OK) && (result != BUSY) && (result != FAILED)) {
     VERIFY(result == OK);
   }
 }

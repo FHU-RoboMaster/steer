@@ -112,7 +112,7 @@ err_t dj_motor_drv_send_group(STM32FDCAN_t *fdcan, dj_motor_group_e group,
 /**
  * @brief 将控制组枚举映射为 bus->groups[] 下标。
  * @param group 控制组 ID。
- * @return 0 对应 0x200，1 对应 0x1FF，2 对应 0x2FF；非法组返回 0xFF。
+ * @return 0:0x200、1:0x1FE、2:0x1FF、3:0x2FE、4:0x2FF；非法组返回 0xFF。
  */
 uint8_t dj_motor_drv_group_index(dj_motor_group_e group);
 

@@ -45,25 +45,30 @@ float dj_motor_drv_reduction_ratio(dj_motor_type_e type) {
 }
 
 /**
- * @brief 判断控制组是否为 0x200 / 0x1FF / 0x2FF 之一。
+ * @brief 判断控制组是否为 0x200 / 0x1FE / 0x1FF / 0x2FE / 0x2FF 之一。
  */
 bool dj_motor_drv_group_is_valid(dj_motor_group_e group) {
-  return (group == DJ_MOTOR_GROUP_200) || (group == DJ_MOTOR_GROUP_1FF) ||
+  return (group == DJ_MOTOR_GROUP_200) || (group == DJ_MOTOR_GROUP_1FE) ||
+         (group == DJ_MOTOR_GROUP_1FF) || (group == DJ_MOTOR_GROUP_2FE) ||
          (group == DJ_MOTOR_GROUP_2FF);
 }
 
 /**
  * @brief 控制组 → groups 数组下标。
- * @return 0..2 或 0xFF（非法）。
+ * @return 0..4 或 0xFF（非法）。
  */
 uint8_t dj_motor_drv_group_index(dj_motor_group_e group) {
   switch (group) {
   case DJ_MOTOR_GROUP_200:
     return 0U;
-  case DJ_MOTOR_GROUP_1FF:
+  case DJ_MOTOR_GROUP_1FE:
     return 1U;
-  case DJ_MOTOR_GROUP_2FF:
+  case DJ_MOTOR_GROUP_1FF:
     return 2U;
+  case DJ_MOTOR_GROUP_2FE:
+    return 3U;
+  case DJ_MOTOR_GROUP_2FF:
+    return 4U;
   default:
     return 0xFFU;
   }

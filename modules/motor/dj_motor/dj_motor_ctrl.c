@@ -24,7 +24,8 @@
 // 清空单条 CAN 总线上的所有电机组状态(不影响控制组 ID)(用作清零并建表)
 static void dj_motor_groups_reset(dj_motor_bus_t *bus) {
   static const dj_motor_group_e ids[DJ_MOTOR_GROUP_COUNT] = {
-      DJ_MOTOR_GROUP_200, DJ_MOTOR_GROUP_1FF, DJ_MOTOR_GROUP_2FF};
+      DJ_MOTOR_GROUP_200, DJ_MOTOR_GROUP_1FE, DJ_MOTOR_GROUP_1FF,
+      DJ_MOTOR_GROUP_2FE, DJ_MOTOR_GROUP_2FF};
 
   for (uint8_t i = 0U; i < DJ_MOTOR_GROUP_COUNT; ++i) {
     dj_motor_group_state_t *group = &bus->groups[i];
@@ -33,8 +34,7 @@ static void dj_motor_groups_reset(dj_motor_bus_t *bus) {
   }
 }
 
-// 根据控制组 ID 取得 bus 内对应的 group_state 指针（0x200、0x1FF、0x2FF
-// 各一组）
+// 根据控制组 ID 取得 bus 内对应的 group_state 指针
 static dj_motor_group_state_t *dj_motor_group_state(dj_motor_bus_t *bus,
                                                     dj_motor_group_e group) {
   const uint8_t index = dj_motor_drv_group_index(group);
@@ -44,16 +44,17 @@ static dj_motor_group_state_t *dj_motor_group_state(dj_motor_bus_t *bus,
   return &bus->groups[index];
 }
 
-// 在临界区外根据 是否在 pending_mask 中置位来发送命令快照，成功时可选清零
-// pending
+// 在临界区外发送命令快照；发送失败且 restore_mask_on_fail != 0 时恢复 pending 位，
+// 避免发送成功后二次清零误抹其他任务写入的下一周期 pending 位。
 static err_t dj_motor_send_snapshot(dj_motor_bus_t *bus,
                                     dj_motor_group_state_t *group,
                                     const int16_t commands[4],
-                                    bool clear_pending_on_ok) {
+                                    uint8_t restore_mask_on_fail) {
   const err_t result = dj_motor_drv_send_group(bus->fdcan, group->id, commands);
-  if ((result == OK) && clear_pending_on_ok) {
+  if ((result != OK) && (restore_mask_on_fail != 0U)) {
     taskENTER_CRITICAL();
-    group->pending_mask = 0U;
+    group->pending_mask =
+        (uint8_t)(group->pending_mask | restore_mask_on_fail);
     taskEXIT_CRITICAL();
   }
   return result;
@@ -240,6 +241,7 @@ err_t dj_motor_set_command(dj_motor_t *motor, int16_t command) {
   }
 
   bool should_send = false;
+  uint8_t sent_mask = 0U;
   int16_t snapshot[DJ_MOTOR_GROUP_SLOT_COUNT] = {0};
 
   taskENTER_CRITICAL();
@@ -249,6 +251,7 @@ err_t dj_motor_set_command(dj_motor_t *motor, int16_t command) {
       (uint8_t)(group->pending_mask | (uint8_t)(1U << motor->route.slot));
   if ((group->group_mask != 0U) && (group->pending_mask == group->group_mask)) {
     memcpy(snapshot, group->tx_buff, sizeof(snapshot));
+    sent_mask = group->pending_mask;
     group->pending_mask = 0U;
     should_send = true;
   }
@@ -258,7 +261,7 @@ err_t dj_motor_set_command(dj_motor_t *motor, int16_t command) {
     return OK;
   }
 
-  return dj_motor_send_snapshot(motor->bus, group, snapshot, true);
+  return dj_motor_send_snapshot(motor->bus, group, snapshot, sent_mask);
 }
 
 /**
@@ -284,11 +287,14 @@ err_t dj_motor_force_flush_group(dj_motor_bus_t *bus,
   }
 
   int16_t snapshot[DJ_MOTOR_GROUP_SLOT_COUNT] = {0};
+  uint8_t saved_pending = 0U;
   taskENTER_CRITICAL();
   memcpy(snapshot, group->tx_buff, sizeof(snapshot));
+  saved_pending = group->pending_mask;
+  group->pending_mask = 0U;
   taskEXIT_CRITICAL();
 
-  return dj_motor_send_snapshot(bus, group, snapshot, true);
+  return dj_motor_send_snapshot(bus, group, snapshot, saved_pending);
 }
 
 /**
@@ -326,7 +332,7 @@ err_t dj_motor_zero_and_flush(dj_motor_bus_t *bus, dj_motor_group_e group_id) {
   memcpy(snapshot, group->tx_buff, sizeof(snapshot));
   taskEXIT_CRITICAL();
 
-  return dj_motor_send_snapshot(bus, group, snapshot, true);
+  return dj_motor_send_snapshot(bus, group, snapshot, 0U);
 }
 
 /**

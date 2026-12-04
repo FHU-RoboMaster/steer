@@ -8,6 +8,7 @@
 #include <stdbool.h>
 
 #include "bsp_fdcan.h"
+#include "can_device.h"
 #include "comp_utils.h"
 #include "dj_motor_ctrl.h"
 #include "dr16.h"
@@ -17,10 +18,9 @@
 /* DR16 task owns the decoded command and updates it periodically. */
 extern DR16_t* dr16;
 
-/* 云台电机总线与实例 */
-static dj_motor_bus_t gimbal_bus;
+/* 云台电机总线（复用 FDCAN1 共享总线）与实例 */
+static dj_motor_bus_t* gimbal_bus;
 static dj_motor_t gimbal_motors[2];
-static err_t gimbal_bus_init_result;
 static err_t gimbal_init_result[2];
 /* 速度环 PID 实例 */
 static PIDInstance_jie pid_speed[2];
@@ -34,30 +34,12 @@ static pid_device_t gimbal_pid_devices[2];
  * @return OK 或错误码
  */
 err_t gimbal_control_init(void) {
-  LOG_DEBUG("云台计算", "开始初始化云台 FDCAN 总线和电机");
-  /* 获取 FDCAN1 的 BSP 对象（假设 FDCAN1 用于云台） */
-  ASSERT(FDCAN1 != NULL);
-  BSP_FDCAN_t fdcan_id = BSP_FDCAN_get_id(FDCAN1);
-  ASSERT(fdcan_id != BSP_FDCAN_ID_ERROR);
-  if (fdcan_id == BSP_FDCAN_ID_ERROR) {
-    LOG_ERROR("云台计算", "未找到 FDCAN1 对象");
-    return NOT_FOUND;
-  }
-
-  STM32FDCAN_t* fdcan1 = STM32FDCAN_GetInstance(fdcan_id);
-  ASSERT(fdcan1 != NULL);
-  if (fdcan1 == NULL) {
-    LOG_ERROR("云台计算", "FDCAN1 控制块为空");
-    return PTR_NULL;
-  }
-
-  /* 初始化云台总线 */
-  gimbal_bus_init_result = dj_motor_bus_init(&gimbal_bus, fdcan1);
-  if (gimbal_bus_init_result != OK) {
-    LOG_ERROR("云台计算", "云台 CAN 总线初始化失败，错误码=%d",
-              (int)gimbal_bus_init_result);
-    VERIFY(gimbal_bus_init_result == OK);
-    return gimbal_bus_init_result;
+  LOG_DEBUG("云台计算", "开始初始化云台 FDCAN 电机（复用 FDCAN1 共享总线）");
+  gimbal_bus = can_device_get_fdcan1_dj_bus();
+  ASSERT(gimbal_bus != NULL);
+  if (gimbal_bus == NULL) {
+    LOG_ERROR("云台计算", "FDCAN1 共享 DJI 总线未初始化");
+    return STATE_ERR;
   }
 
   /* 初始化两个 GM6020 云台电机（控制组 0x1FF）
@@ -66,7 +48,7 @@ err_t gimbal_control_init(void) {
    *   俯仰电机 PITCH = 2 号电机
    * reversed 参数根据实际机械安装方向设置 */
   gimbal_init_result[0] =
-      dj_motor_init(&gimbal_motors[0], &gimbal_bus, DJ_MOTOR_GM6020, 1,
+      dj_motor_init(&gimbal_motors[0], gimbal_bus, DJ_MOTOR_GM6020, 1,
                     false); /* 偏航YAW电机 = 1 号 */
   if (gimbal_init_result[0] != OK) {
     LOG_ERROR("云台计算", "偏航电机初始化失败，错误码=%d",
@@ -76,7 +58,7 @@ err_t gimbal_control_init(void) {
   }
 
   gimbal_init_result[1] =
-      dj_motor_init(&gimbal_motors[1], &gimbal_bus, DJ_MOTOR_GM6020, 2,
+      dj_motor_init(&gimbal_motors[1], gimbal_bus, DJ_MOTOR_GM6020, 2,
                     false); /* 俯仰PITCH电机 = 2 号 */
   if (gimbal_init_result[1] != OK) {
     LOG_ERROR("云台计算", "俯仰电机初始化失败，错误码=%d",

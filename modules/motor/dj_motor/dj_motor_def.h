@@ -50,8 +50,8 @@
 #define DJ_MOTOR_M2006_LIMIT (10000)
 /** GM6020 电压原始指令绝对值限幅 */
 #define DJ_MOTOR_GM6020_LIMIT (30000)
-/** M3508 减速比（转子转速 → 输出轴） */
-#define DJ_MOTOR_M3508_REDUCTION_RATIO (19.0f)
+/** M3508 减速比（转子转速 → 输出轴，官方行星减速箱为 3591/187 ≈ 19.2032） */
+#define DJ_MOTOR_M3508_REDUCTION_RATIO (3591.0f / 187.0f)
 /** M2006 减速比 */
 #define DJ_MOTOR_M2006_REDUCTION_RATIO (36.0f)
 /** GM6020 视为直驱，减速比为 1 */

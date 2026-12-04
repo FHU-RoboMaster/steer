@@ -1,10 +1,20 @@
 #pragma once
 
 #include "comp_cmd.h"
+#include "dj_motor_def.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/**
+ * @brief 获取 FDCAN1 共享的 DJI 电机总线对象。
+ *
+ * 同一物理 CAN 总线（如 FDCAN1 上共用 0x1FF 组的发射机构与云台）必须共用
+ * 同一个 dj_motor_bus_t，避免不同模块发送 0x1FF 时互相把对方槽位清零。
+ * @return 已初始化的共享总线指针；未初始化时返回 NULL。
+ */
+dj_motor_bus_t* can_device_get_fdcan1_dj_bus(void);
 
 /**
  * @brief 完成三路 FDCAN 对象绑定、过滤器配置、设备注册与总线启动。
