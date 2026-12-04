@@ -40,19 +40,44 @@ static _Atomic uint8_t bsp_fdcan_tx_fault_reported;
 // ==================== 内部辅助函数 ====================
 
 /**
- * @brief 进入极短关中断临界区（RTOS 无关，调度器启动前后均可安全使用）
+ * 临界区 BASEPRI 屏蔽阈值（数值越小优先级越高）。
+ * 默认对齐 FreeRTOS configMAX_SYSCALL_INTERRUPT_PRIORITY（抢占优先级 5 = 0x50），
+ * 屏蔽任务切换与优先级 ≥ 5 的外设中断（含 FDCAN），同时不延迟 0~4 级高实时中断。
+ */
+#ifndef BSP_FDCAN_CRITICAL_BASEPRI
+#ifdef __NVIC_PRIO_BITS
+#define BSP_FDCAN_CRITICAL_BASEPRI (5U << (8U - __NVIC_PRIO_BITS))
+#else
+#define BSP_FDCAN_CRITICAL_BASEPRI (0x50U)
+#endif
+#endif
+
+/**
+ * @brief 进入极短 BASEPRI 临界区（RTOS 无关，不阻塞高优先级 0~4 硬件中断）
+ *
+ * 使用 ARMv7-M 的 BASEPRI_MAX 硬件指令，嵌套在更严格屏蔽阈值内时不会降低屏蔽等级。
  */
 static uint32_t BSP_FDCAN_enter_critical(void) {
+#if defined(__CORTEX_M) && (__CORTEX_M >= 3U)
+  const uint32_t basepri = __get_BASEPRI();
+  __set_BASEPRI_MAX(BSP_FDCAN_CRITICAL_BASEPRI);
+  return basepri;
+#else
   const uint32_t primask = __get_PRIMASK();
   __disable_irq();
   return primask;
+#endif
 }
 
 /**
- * @brief 退出关中断临界区，恢复原 PRIMASK 状态
+ * @brief 退出临界区，恢复原 BASEPRI（或 PRIMASK）状态
  */
-static void BSP_FDCAN_exit_critical(uint32_t primask) {
-  __set_PRIMASK(primask);
+static void BSP_FDCAN_exit_critical(uint32_t state) {
+#if defined(__CORTEX_M) && (__CORTEX_M >= 3U)
+  __set_BASEPRI(state);
+#else
+  __set_PRIMASK(state);
+#endif
 }
 
 /**
@@ -518,7 +543,7 @@ static err_t BSP_FDCAN_send_frame_hw(FDCAN_HandleTypeDef* fdcan_handle,
   }
 
   /* 临界区保护 TX FIFO 空位查询与 PutIndex 写入，防止多任务并发发送写坏同一槽位。 */
-  const uint32_t primask = BSP_FDCAN_enter_critical();
+  const uint32_t lock_state = BSP_FDCAN_enter_critical();
   err_t result = OK;
   if (HAL_FDCAN_GetTxFifoFreeLevel(fdcan_handle) == 0U) {
     result = BUSY;
@@ -526,7 +551,7 @@ static err_t BSP_FDCAN_send_frame_hw(FDCAN_HandleTypeDef* fdcan_handle,
              HAL_OK) {
     result = FAILED;
   }
-  BSP_FDCAN_exit_critical(primask);
+  BSP_FDCAN_exit_critical(lock_state);
   return result;
 }
 
