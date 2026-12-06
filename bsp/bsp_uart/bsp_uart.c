@@ -1,6 +1,5 @@
 #include "bsp_uart.h"
 
-#include <stdalign.h>
 #include <stdatomic.h>
 #include <string.h>
 
@@ -14,31 +13,26 @@
 #define BSP_UART_RX_RECOVERY_DELAY_MS (10U)
 
 // ==================== DMA 对象表 ====================
-//! RX = 硬件循环 DMA + 软件读指针；TX 分为变长单次帧和定长连续硬件 DBM。
+//! RX = 硬件环形 DMA + 软件读指针（IDLE 切分）；TX = 软件双缓冲 DMA。
 //! HAL 回调只负责切分数据和推进发送状态，协议解析和复杂业务应放在任务上下文。
 
-//! 单缓冲 RX 控制块映射表。
-//! 第一维按 BSP_UART_t 逻辑设备索引，HAL RX 事件通过外设 Instance
-//! 反查到对应对象。
+//! 环形 DMA RX 控制块映射表。
+//! 按 BSP_UART_t 逻辑设备索引，HAL RX 事件通过外设 Instance 反查到对应对象。
 static STM32UART_t* stm32_uart_map[BSP_UART_NUMBER] = {0};
 
-//! 变长帧 TX 控制块映射表。
+//! 软件双缓冲 DMA TX 控制块映射表。
 //! HAL TX 完成回调通过该表找到正在发送的 TX 对象，并触发续发。
 static STM32UARTFrameTx_t* stm32_uart_frame_tx_map[BSP_UART_NUMBER] = {0};
 
-//! 硬件 DBM 对象表，与变长帧 TX 表互斥。
-static STM32UARTDoubleBufTx_t* stm32_uart_double_buf_tx_map[BSP_UART_NUMBER] = {
-    0};
-
 #if BSP_UART_DMA_FALLBACK_ENABLE
-//! H7 兼容旧模块回退缓冲：位于 .axi_ram 且按 32 字节对齐。
+//! H7 兼容旧模块回退缓冲：位于 .axi_ram 且按 D-Cache line 对齐。
 //! 当调用方把 RX/FrameTx 缓冲放在 DTCMRAM 或未按 Cache line 对齐时自动回退使用。
-static alignas(32) uint8_t stm32_uart_rx_fallback_buf
+static uint8_t stm32_uart_rx_fallback_buf
     [BSP_UART_NUMBER][BSP_UART_DMA_ALIGN_UP(BSP_UART_DMA_FALLBACK_RX_SIZE)]
-    BSP_UART_DMA_SECTION;
-static alignas(32) uint8_t stm32_uart_tx_fallback_buf
+    BSP_UART_ALIGN_ATTR(BSP_UART_DCACHE_LINE_SIZE) BSP_UART_DMA_SECTION;
+static uint8_t stm32_uart_tx_fallback_buf
     [BSP_UART_NUMBER][2U][BSP_UART_DMA_ALIGN_UP(BSP_UART_DMA_FALLBACK_TX_SIZE)]
-    BSP_UART_DMA_SECTION;
+    BSP_UART_ALIGN_ATTR(BSP_UART_DCACHE_LINE_SIZE) BSP_UART_DMA_SECTION;
 #endif
 
 //! RX 突发错误冷却恢复定时器（静态分配，避免 ISR 连续出错时风暴抢占 CPU）。
@@ -95,45 +89,56 @@ static inline void STM32_UART_InvalidateDCacheByAddr(void* addr, size_t size) {
 #endif
 }
 
-//! 返回 UART 发送数据寄存器地址（H7 为 TDR，F4 为 DR）。
-static inline volatile uint32_t* STM32_UART_TxDataReg(
-    UART_HandleTypeDef* huart) {
-#if defined(USART_TDR_TDR)
-  return &huart->Instance->TDR;
+//! 状态同时被任务和 ISR 访问；保存 PRIMASK，兼容嵌套临界区。
+static inline uint32_t STM32_UART_Lock(void) {
+  const uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+  return primask;
+}
+
+static inline void STM32_UART_Unlock(uint32_t primask) {
+  __set_PRIMASK(primask);
+}
+
+//! 原子清除 UART 控制寄存器指定位（避免与同串口 TX 并发修改 CR1/CR3 时互相覆盖）。
+static inline void STM32_UART_AtomicClearBit(volatile uint32_t* reg,
+                                             uint32_t mask) {
+#if defined(ATOMIC_CLEAR_BIT)
+  ATOMIC_CLEAR_BIT(*reg, mask);
 #else
-  return &huart->Instance->DR;
+  const uint32_t primask = STM32_UART_Lock();
+  CLEAR_BIT(*reg, mask);
+  STM32_UART_Unlock(primask);
 #endif
 }
 
-//! 清除 UART 残留的 RX 错误与空闲标志（H7 通过 ICR 清除，F4 读 SR+DR）。
+//! 清除 UART 残留的 RX 错误与空闲标志（H7 通过 ICR 清除并仅冲刷 RDR，F4 读 SR+DR）。
 static inline void STM32_UART_ClearRxFlags(UART_HandleTypeDef* huart) {
 #if defined(UART_CLEAR_OREF)
   __HAL_UART_CLEAR_FLAG(huart, UART_CLEAR_PEF | UART_CLEAR_FEF |
                                    UART_CLEAR_NEF | UART_CLEAR_OREF |
                                    UART_CLEAR_IDLEF);
+#if defined(UART_RXDATA_FLUSH_REQUEST)
+  /* RQR 为只写触发寄存器：仅冲刷 RX 数据寄存器/FIFO，绝不触碰 TX。 */
+  huart->Instance->RQR = UART_RXDATA_FLUSH_REQUEST;
+#endif
 #else
   __HAL_UART_CLEAR_OREFLAG(huart);
 #endif
 }
 
-//! 清除 UART TC 标志（H7 使用 UART_CLEAR_TCF，F4 使用 UART_FLAG_TC）。
-static inline void STM32_UART_ClearTcFlag(UART_HandleTypeDef* huart) {
-#if defined(UART_CLEAR_TCF)
-  __HAL_UART_CLEAR_FLAG(huart, UART_CLEAR_TCF);
-#else
-  __HAL_UART_CLEAR_FLAG(huart, UART_FLAG_TC);
-#endif
-}
-
-//! 关闭 UART RX 侧错误/空闲中断与 DMA 接收请求。
+//! 关闭 UART RX 侧错误/空闲中断与 DMA 接收请求（不触碰同寄存器内的 TX 位）。
 static inline void STM32_UART_ClearRxInterrupts(UART_HandleTypeDef* huart) {
-  CLEAR_BIT(huart->Instance->CR1,
-            USART_CR1_RXNEIE | USART_CR1_PEIE | USART_CR1_IDLEIE);
+  STM32_UART_AtomicClearBit(
+      &huart->Instance->CR1,
+      USART_CR1_RXNEIE | USART_CR1_PEIE | USART_CR1_IDLEIE);
 #ifdef USART_CR3_RXFTIE
-  CLEAR_BIT(huart->Instance->CR3,
-            USART_CR3_EIE | USART_CR3_DMAR | USART_CR3_RXFTIE);
+  STM32_UART_AtomicClearBit(
+      &huart->Instance->CR3,
+      USART_CR3_EIE | USART_CR3_DMAR | USART_CR3_RXFTIE);
 #else
-  CLEAR_BIT(huart->Instance->CR3, USART_CR3_EIE | USART_CR3_DMAR);
+  STM32_UART_AtomicClearBit(&huart->Instance->CR3,
+                            USART_CR3_EIE | USART_CR3_DMAR);
 #endif
 }
 
@@ -178,78 +183,12 @@ static inline bool STM32_UART_DMA_IsCircular(const DMA_HandleTypeDef* hdma) {
 #endif
 }
 
-//! 读取硬件双缓冲当前目标页（0 表示 M0，1 表示 M1）。
-static inline uint8_t STM32_UART_DMA_GetCurrentTarget(
-    const DMA_HandleTypeDef* hdma) {
-#if defined(IS_DMA_STREAM_INSTANCE) && defined(BDMA_CCR_CT)
-  if (IS_DMA_STREAM_INSTANCE(hdma->Instance)) {
-    return ((((DMA_Stream_TypeDef*)hdma->Instance)->CR & DMA_SxCR_CT) == 0U)
-               ? 0U
-               : 1U;
-  }
-  return ((((BDMA_Channel_TypeDef*)hdma->Instance)->CCR & BDMA_CCR_CT) == 0U)
-             ? 0U
-             : 1U;
-#else
-  return ((((DMA_Stream_TypeDef*)hdma->Instance)->CR & DMA_SxCR_CT) == 0U) ? 0U
-                                                                           : 1U;
-#endif
-}
-
-//! 清除硬件双缓冲当前目标页标志，使下次启动从 M0 开始。
-static inline void STM32_UART_DMA_ClearCurrentTarget(DMA_HandleTypeDef* hdma) {
-#if defined(IS_DMA_STREAM_INSTANCE) && defined(BDMA_CCR_CT)
-  if (IS_DMA_STREAM_INSTANCE(hdma->Instance)) {
-    CLEAR_BIT(((DMA_Stream_TypeDef*)hdma->Instance)->CR, DMA_SxCR_CT);
-  } else {
-    CLEAR_BIT(((BDMA_Channel_TypeDef*)hdma->Instance)->CCR, BDMA_CCR_CT);
-  }
-#else
-  CLEAR_BIT(((DMA_Stream_TypeDef*)hdma->Instance)->CR, DMA_SxCR_CT);
-#endif
-}
-
 //! 关闭指定 DMA 流/通道的全部中断。
 static inline void STM32_UART_DMA_DisableAllIT(DMA_HandleTypeDef* hdma) {
   __HAL_DMA_DISABLE_IT(hdma, DMA_IT_TC | DMA_IT_HT | DMA_IT_TE | DMA_IT_DME);
   if (!STM32_UART_DMA_IsBDMA(hdma)) {
     __HAL_DMA_DISABLE_IT(hdma, DMA_IT_FE);
   }
-}
-
-//! 配置硬件双缓冲寄存器（兼容 DMA Stream 与 H7 BDMA Channel）。
-static inline void STM32_UART_DMA_ConfigDoubleBuffer(DMA_HandleTypeDef* hdma,
-                                                     uint32_t periph_addr,
-                                                     uint32_t m0_addr,
-                                                     uint32_t m1_addr,
-                                                     uint32_t length) {
-#if defined(IS_DMA_STREAM_INSTANCE) && defined(BDMA_CCR_DBM)
-  if (IS_DMA_STREAM_INSTANCE(hdma->Instance)) {
-    DMA_Stream_TypeDef* stream = (DMA_Stream_TypeDef*)hdma->Instance;
-    CLEAR_BIT(stream->CR, DMA_SxCR_CT | DMA_SxCR_PFCTRL);
-    SET_BIT(stream->CR, DMA_SxCR_DBM);
-    stream->PAR = periph_addr;
-    stream->M0AR = m0_addr;
-    stream->M1AR = m1_addr;
-    stream->NDTR = length;
-  } else {
-    BDMA_Channel_TypeDef* channel = (BDMA_Channel_TypeDef*)hdma->Instance;
-    CLEAR_BIT(channel->CCR, BDMA_CCR_CT);
-    SET_BIT(channel->CCR, BDMA_CCR_DBM);
-    channel->CPAR = periph_addr;
-    channel->CM0AR = m0_addr;
-    channel->CM1AR = m1_addr;
-    channel->CNDTR = length;
-  }
-#else
-  DMA_Stream_TypeDef* stream = (DMA_Stream_TypeDef*)hdma->Instance;
-  CLEAR_BIT(stream->CR, DMA_SxCR_CT | DMA_SxCR_PFCTRL);
-  SET_BIT(stream->CR, DMA_SxCR_DBM);
-  stream->PAR = periph_addr;
-  stream->M0AR = m0_addr;
-  stream->M1AR = m1_addr;
-  stream->NDTR = length;
-#endif
 }
 
 //! 检查缓冲区是否位于当前 DMA 控制器可访问的内存区域。
@@ -308,9 +247,12 @@ static bool STM32_UART_IsDmaAccessible(const DMA_HandleTypeDef* hdma,
 }
 
 //! 检查 RX DMA 缓冲区首地址和长度是否均按 D-Cache line（32 字节）对齐。
-//! 避免 InvalidateDCache 误清同 cache line 内的相邻变量。
+//! 避免 InvalidateDCache 误清同 cache line 内的相邻变量；D-Cache 未启用时放行。
 static bool STM32_UART_IsCacheLineAligned(const void* addr, size_t size) {
 #if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
+  if (!STM32_UART_IsDCacheEnabled()) {
+    return true;
+  }
   const uintptr_t line_mask = (uintptr_t)(BSP_UART_DCACHE_LINE_SIZE - 1U);
   return ((((uintptr_t)addr) & line_mask) == 0U) && ((size & line_mask) == 0U);
 #else
@@ -320,10 +262,13 @@ static bool STM32_UART_IsCacheLineAligned(const void* addr, size_t size) {
 #endif
 }
 
-//! 检查两块 TX 缓冲在 D-Cache 平台上是否均按 32 字节对齐且不共享 cache line。
+//! 检查两块 TX 缓冲在开启 D-Cache 时是否均按 32 字节对齐且不共享 cache line。
 static bool STM32_UART_TxBuffersCacheSeparated(BSP_UART_RawData_t buf0,
                                                BSP_UART_RawData_t buf1) {
 #if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
+  if (!STM32_UART_IsDCacheEnabled()) {
+    return true;
+  }
   const uintptr_t line_mask = (uintptr_t)(BSP_UART_DCACHE_LINE_SIZE - 1U);
   const uintptr_t addr0 = (uintptr_t)buf0.addr_;
   const uintptr_t addr1 = (uintptr_t)buf1.addr_;
@@ -338,14 +283,21 @@ static bool STM32_UART_TxBuffersCacheSeparated(BSP_UART_RawData_t buf0,
 #endif
 }
 
-//! TX 状态同时被任务和 DMA ISR 使用；保存 PRIMASK，兼容嵌套临界区。
-static uint32_t STM32_UART_TX_Lock(void) {
-  const uint32_t primask = __get_PRIMASK();
-  __disable_irq();
-  return primask;
+//! 检查 RX 缓冲是否同时满足 DMA 可访问与 Cache line 对齐要求。
+static bool STM32_UART_IsRxBufValid(const DMA_HandleTypeDef* hdma,
+                                    BSP_UART_RawData_t buf) {
+  return STM32_UART_IsDmaAccessible(hdma, buf.addr_, buf.size_) &&
+         STM32_UART_IsCacheLineAligned(buf.addr_, buf.size_);
 }
 
-static void STM32_UART_TX_Unlock(uint32_t primask) { __set_PRIMASK(primask); }
+//! 检查软件双缓冲 TX 的两块缓冲是否同时满足 DMA 可访问与 Cache 隔离要求。
+static bool STM32_UART_IsTxBufsValid(const DMA_HandleTypeDef* hdma,
+                                     BSP_UART_RawData_t buf0,
+                                     BSP_UART_RawData_t buf1) {
+  return STM32_UART_IsDmaAccessible(hdma, buf0.addr_, buf0.size_) &&
+         STM32_UART_IsDmaAccessible(hdma, buf1.addr_, buf1.size_) &&
+         STM32_UART_TxBuffersCacheSeparated(buf0, buf1);
+}
 
 //! 两块缓冲必须等长且不重叠，长度受 DMA 16 位 NDTR 限制。
 static bool STM32_UART_TX_ValidBuffers(BSP_UART_RawData_t buf0,
@@ -367,119 +319,73 @@ BSP_UART_t BSP_UART_get_id(USART_TypeDef* addr) {
   }
 
 #ifdef USART1
-  if (addr == USART1) {
-    return BSP_USART1;
-  }
+  if (addr == USART1) return BSP_USART1;
 #endif
 #ifdef USART2
-  if (addr == USART2) {
-    return BSP_USART2;
-  }
+  if (addr == USART2) return BSP_USART2;
 #endif
 #ifdef USART3
-  if (addr == USART3) {
-    return BSP_USART3;
-  }
+  if (addr == USART3) return BSP_USART3;
 #endif
 #ifdef USART4
-  if (addr == USART4) {
-    return BSP_USART4;
-  }
+  if (addr == USART4) return BSP_USART4;
 #endif
 #ifdef USART5
-  if (addr == USART5) {
-    return BSP_USART5;
-  }
+  if (addr == USART5) return BSP_USART5;
 #endif
 #ifdef USART6
-  if (addr == USART6) {
-    return BSP_USART6;
-  }
+  if (addr == USART6) return BSP_USART6;
 #endif
 #ifdef USART7
-  if (addr == USART7) {
-    return BSP_USART7;
-  }
+  if (addr == USART7) return BSP_USART7;
 #endif
 #ifdef USART8
-  if (addr == USART8) {
-    return BSP_USART8;
-  }
+  if (addr == USART8) return BSP_USART8;
 #endif
 #ifdef USART9
-  if (addr == USART9) {
-    return BSP_USART9;
-  }
+  if (addr == USART9) return BSP_USART9;
 #endif
 #ifdef USART10
-  if (addr == USART10) {
-    return BSP_USART10;
-  }
+  if (addr == USART10) return BSP_USART10;
 #endif
 #ifdef UART1
-  if (addr == UART1) {
-    return BSP_UART1;
-  }
+  if (addr == UART1) return BSP_UART1;
 #endif
 #ifdef UART2
-  if (addr == UART2) {
-    return BSP_UART2;
-  }
+  if (addr == UART2) return BSP_UART2;
 #endif
 #ifdef UART3
-  if (addr == UART3) {
-    return BSP_UART3;
-  }
+  if (addr == UART3) return BSP_UART3;
 #endif
 #ifdef UART4
-  if (addr == UART4) {
-    return BSP_UART4;
-  }
+  if (addr == UART4) return BSP_UART4;
 #endif
 #ifdef UART5
-  if (addr == UART5) {
-    return BSP_UART5;
-  }
+  if (addr == UART5) return BSP_UART5;
 #endif
 #ifdef UART6
-  if (addr == UART6) {
-    return BSP_UART6;
-  }
+  if (addr == UART6) return BSP_UART6;
 #endif
 #ifdef UART7
-  if (addr == UART7) {
-    return BSP_UART7;
-  }
+  if (addr == UART7) return BSP_UART7;
 #endif
 #ifdef UART8
-  if (addr == UART8) {
-    return BSP_UART8;
-  }
+  if (addr == UART8) return BSP_UART8;
 #endif
 #ifdef UART9
-  if (addr == UART9) {
-    return BSP_UART9;
-  }
+  if (addr == UART9) return BSP_UART9;
 #endif
 #ifdef UART10
-  if (addr == UART10) {
-    return BSP_UART10;
-  }
+  if (addr == UART10) return BSP_UART10;
 #endif
 #ifdef LPUART1
-  if (addr == LPUART1) {
-    return BSP_LPUART1;
-  }
+  if (addr == LPUART1) return BSP_LPUART1;
 #endif
 #ifdef LPUART2
-  if (addr == LPUART2) {
-    return BSP_LPUART2;
-  }
+  if (addr == LPUART2) return BSP_LPUART2;
 #endif
 #ifdef LPUART3
-  if (addr == LPUART3) {
-    return BSP_LPUART3;
-  }
+  if (addr == LPUART3) return BSP_LPUART3;
 #endif
 
   return BSP_UART_ID_ERROR;
@@ -491,10 +397,11 @@ static bool BSP_UART_is_valid_id(BSP_UART_t id) {
   return (id != BSP_UART_ID_ERROR) && (id < BSP_UART_NUMBER);
 }
 
-// ==================== 单缓冲 DMA RX ====================
+// ==================== 环形 DMA RX ====================
 
-//! 初始化单缓冲 DMA RX 控制块。
+//! 初始化环形 DMA RX 控制块。
 //! 该函数只做参数绑定和对象注册；DMA 接收由 STM32UART_SetRxDMA() 显式启动。
+//! 先完成所有参数与运行状态检查，再写入控制块，避免重复初始化失败破坏在线对象。
 err_t STM32UART_Init(STM32UART_t* self, UART_HandleTypeDef* uart_handle,
                      BSP_UART_RawData_t dma_buff_rx,
                      STM32UART_RxCallback_t callback) {
@@ -503,80 +410,73 @@ err_t STM32UART_Init(STM32UART_t* self, UART_HandleTypeDef* uart_handle,
     return PTR_NULL;
   }
 
-  self->id_ = (uart_handle != NULL) ? BSP_UART_get_id(uart_handle->Instance)
-                                    : BSP_UART_ID_ERROR;
-  self->last_rx_pos_ = 0U;
-  self->dma_buff_rx_ = dma_buff_rx;
-  self->uart_handle_ = uart_handle;
-  self->rx_callback_ = callback;
-  self->last_error_ = PENDING;
-  self->rx_error_count_ = 0U;
-  self->rx_err_window_tick_ = 0U;
-  self->rx_err_burst_count_ = 0U;
-  self->rx_enabled_ = false;
-  self->rx_restart_pending_ = false;
-  self->rx_restarting_ = false;
-
-  ASSERT(self->uart_handle_ != NULL);
-  if (self->uart_handle_ == NULL) {
+  ASSERT(uart_handle != NULL);
+  if (uart_handle == NULL) {
     self->last_error_ = PTR_NULL;
     LOG_ERROR("UART", "接收初始化失败：HAL句柄为空");
     return self->last_error_;
   }
 
-  ASSERT(BSP_UART_is_valid_id(self->id_));
-  if (!BSP_UART_is_valid_id(self->id_)) {
+  const BSP_UART_t id = BSP_UART_get_id(uart_handle->Instance);
+  ASSERT(BSP_UART_is_valid_id(id));
+  if (!BSP_UART_is_valid_id(id)) {
     self->last_error_ = NOT_FOUND;
     LOG_ERROR("UART", "接收初始化失败：不支持的UART外设");
     return self->last_error_;
   }
 
-  ASSERT(self->dma_buff_rx_.addr_ != NULL);
-  if (self->dma_buff_rx_.addr_ == NULL) {
+  ASSERT(dma_buff_rx.addr_ != NULL);
+  if (dma_buff_rx.addr_ == NULL) {
     self->last_error_ = PTR_NULL;
     LOG_ERROR("UART", "接收初始化失败：DMA缓冲区地址为空");
     return self->last_error_;
   }
 
-  ASSERT((self->dma_buff_rx_.size_ > 0U) &&
-         (self->dma_buff_rx_.size_ <= UINT16_MAX));
-  if ((self->dma_buff_rx_.size_ == 0U) ||
-      (self->dma_buff_rx_.size_ > UINT16_MAX)) {
+  ASSERT((dma_buff_rx.size_ > 0U) && (dma_buff_rx.size_ <= UINT16_MAX));
+  if ((dma_buff_rx.size_ == 0U) || (dma_buff_rx.size_ > UINT16_MAX)) {
     self->last_error_ = SIZE_ERR;
     LOG_ERROR("UART", "接收初始化失败：DMA缓冲区长度无效");
     return self->last_error_;
   }
 
-  ASSERT((stm32_uart_map[self->id_] == NULL) ||
-         (stm32_uart_map[self->id_] == self));
-  if ((stm32_uart_map[self->id_] != NULL) &&
-      (stm32_uart_map[self->id_] != self)) {
+  ASSERT((stm32_uart_map[id] == NULL) || (stm32_uart_map[id] == self));
+  if ((stm32_uart_map[id] != NULL) && (stm32_uart_map[id] != self)) {
     self->last_error_ = BUSY;
     LOG_ERROR("UART", "接收初始化失败：串口逻辑编号=%u 已被其他对象注册",
-              (unsigned)self->id_);
+              (unsigned)id);
     return self->last_error_;
   }
 
-  const bool rx_buf_ok =
-      STM32_UART_IsDmaAccessible(self->uart_handle_->hdmarx,
-                                 self->dma_buff_rx_.addr_,
-                                 self->dma_buff_rx_.size_) &&
-      STM32_UART_IsCacheLineAligned(self->dma_buff_rx_.addr_,
-                                    self->dma_buff_rx_.size_);
-  if (!rx_buf_ok) {
+  if ((stm32_uart_map[id] == self) &&
+      (self->rx_enabled_ || self->rx_restarting_ ||
+       (uart_handle->RxState != HAL_UART_STATE_READY) ||
+       STM32_UART_DMA_IsEnabled(uart_handle->hdmarx))) {
+    self->last_error_ = BUSY;
+    LOG_WARN("UART", "拒绝接收初始化：串口逻辑编号=%u 正在接收或重启中",
+             (unsigned)id);
+    return self->last_error_;
+  }
+
+  BSP_UART_RawData_t selected_buf = dma_buff_rx;
+  bool used_fallback = false;
+  if (!STM32_UART_IsRxBufValid(uart_handle->hdmarx, selected_buf)) {
 #if BSP_UART_DMA_FALLBACK_ENABLE
-    if (!STM32_UART_DMA_IsBDMA(self->uart_handle_->hdmarx)) {
+    if (!STM32_UART_DMA_IsBDMA(uart_handle->hdmarx)) {
       const size_t fallback_cap = sizeof(stm32_uart_rx_fallback_buf[0]);
-      size_t fallback_size = BSP_UART_DMA_ALIGN_UP(self->dma_buff_rx_.size_);
+      size_t fallback_size = BSP_UART_DMA_ALIGN_UP(selected_buf.size_);
       if (fallback_size > fallback_cap) {
         fallback_size = fallback_cap;
       }
-      self->dma_buff_rx_.addr_ = stm32_uart_rx_fallback_buf[self->id_];
-      self->dma_buff_rx_.size_ = fallback_size;
-      LOG_WARN("UART",
-               "串口逻辑编号=%u 的RX缓冲不满足DMA/Cache要求，已切换至.axi_ram"
-               "回退缓冲(%u字节)",
-               (unsigned)self->id_, (unsigned)fallback_size);
+      const BSP_UART_RawData_t fallback_buf = {stm32_uart_rx_fallback_buf[id],
+                                               fallback_size};
+      if (!STM32_UART_IsRxBufValid(uart_handle->hdmarx, fallback_buf)) {
+        self->last_error_ = ARG_ERR;
+        LOG_ERROR("UART",
+                  "接收初始化失败：.axi_ram回退缓冲不可被DMA访问，请检查链接脚本");
+        return self->last_error_;
+      }
+      selected_buf = fallback_buf;
+      used_fallback = true;
     } else {
       self->last_error_ = ARG_ERR;
       LOG_ERROR("UART",
@@ -590,11 +490,31 @@ err_t STM32UART_Init(STM32UART_t* self, UART_HandleTypeDef* uart_handle,
 #endif
   }
 
-  stm32_uart_map[self->id_] = self;
+  const uint32_t primask = STM32_UART_Lock();
+  self->id_ = id;
+  self->last_rx_pos_ = 0U;
+  self->dma_buff_rx_ = selected_buf;
+  self->uart_handle_ = uart_handle;
+  self->rx_callback_ = callback;
+  self->rx_error_count_ = 0U;
+  self->rx_err_window_tick_ = 0U;
+  self->rx_err_burst_count_ = 0U;
+  self->rx_enabled_ = false;
+  self->rx_restart_pending_ = false;
+  self->rx_restarting_ = false;
+  stm32_uart_map[id] = self;
   self->last_error_ = OK;
+  STM32_UART_Unlock(primask);
+
+  if (used_fallback) {
+    LOG_WARN("UART",
+             "串口逻辑编号=%u 的RX缓冲不满足DMA/Cache要求，已切换至.axi_ram"
+             "回退缓冲(%u字节)",
+             (unsigned)id, (unsigned)selected_buf.size_);
+  }
   LOG_DEBUG("UART", "接收初始化完成 串口逻辑编号=%u 缓冲区=%u字节",
-            (unsigned)self->id_, (unsigned)self->dma_buff_rx_.size_);
-  return self->last_error_;
+            (unsigned)id, (unsigned)selected_buf.size_);
+  return OK;
 }
 
 //! 确保 RX 错误冷却恢复定时器已在任务上下文中静态创建。
@@ -611,36 +531,34 @@ static void STM32_UART_EnsureRxRecoveryTimer(void) {
         NULL, STM32_UART_RxRecoveryTimerCallback, &rx_recovery_timer_buf);
     atomic_store(&rx_recovery_timer_state,
                  (rx_recovery_timer != NULL) ? 2U : 0U);
-  }
-}
-
-//! 从任务上下文触发一次性延迟 RX 恢复。
-static void STM32_UART_ScheduleRxRecoveryFromTask(void) {
-  if ((xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED) &&
-      (atomic_load(&rx_recovery_timer_state) == 2U) &&
-      (rx_recovery_timer != NULL)) {
-    if (!atomic_exchange(&rx_recovery_timer_armed, true)) {
-      if (xTimerStart(rx_recovery_timer, 0U) != pdPASS) {
-        atomic_store(&rx_recovery_timer_armed, false);
+  } else {
+    while (atomic_load(&rx_recovery_timer_state) == 1U) {
+      if (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING) {
+        taskYIELD();
       }
     }
   }
 }
 
-//! 从 ISR 触发一次性延迟 RX 恢复（当 ISR 内直启受突发限流或 DMA 尚未停稳时）。
-static void STM32_UART_ScheduleRxRecoveryFromISR(void) {
-  if ((xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED) &&
-      (atomic_load(&rx_recovery_timer_state) == 2U) &&
-      (rx_recovery_timer != NULL)) {
-    if (!atomic_exchange(&rx_recovery_timer_armed, true)) {
-      BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-      if (xTimerStartFromISR(rx_recovery_timer, &xHigherPriorityTaskWoken) ==
-          pdPASS) {
-        portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
-      } else {
-        atomic_store(&rx_recovery_timer_armed, false);
-      }
+//! 触发一次性延迟 RX 恢复（兼容任务上下文与 ISR 上下文）。
+static void STM32_UART_ScheduleRxRecovery(bool from_isr) {
+  if ((xTaskGetSchedulerState() == taskSCHEDULER_NOT_STARTED) ||
+      (atomic_load(&rx_recovery_timer_state) != 2U) ||
+      (rx_recovery_timer == NULL) ||
+      atomic_exchange(&rx_recovery_timer_armed, true)) {
+    return;
+  }
+
+  if (from_isr) {
+    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+    if (xTimerStartFromISR(rx_recovery_timer, &xHigherPriorityTaskWoken) ==
+        pdPASS) {
+      portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+    } else {
+      atomic_store(&rx_recovery_timer_armed, false);
     }
+  } else if (xTimerStart(rx_recovery_timer, 0U) != pdPASS) {
+    atomic_store(&rx_recovery_timer_armed, false);
   }
 }
 
@@ -671,17 +589,15 @@ static bool STM32_UART_TryRestartRxInISR(STM32UART_t* self) {
       (self->dma_buff_rx_.addr_ == NULL) || (self->dma_buff_rx_.size_ == 0U) ||
       (self->dma_buff_rx_.size_ > UINT16_MAX) ||
       (hdma->Init.Mode != DMA_CIRCULAR) || !STM32_UART_DMA_IsCircular(hdma) ||
-      !STM32_UART_IsDmaAccessible(hdma, self->dma_buff_rx_.addr_,
-                                  self->dma_buff_rx_.size_) ||
-      !STM32_UART_IsCacheLineAligned(self->dma_buff_rx_.addr_,
-                                     self->dma_buff_rx_.size_)) {
+      !STM32_UART_IsRxBufValid(hdma, self->dma_buff_rx_)) {
     return false;
   }
 
   if (STM32_UART_DMA_IsEnabled(hdma)) {
-    CLEAR_BIT(huart->Instance->CR3, USART_CR3_DMAR);
+    STM32_UART_AtomicClearBit(&huart->Instance->CR3, USART_CR3_DMAR);
     STM32_UART_DMA_DisableAllIT(hdma);
     __HAL_DMA_DISABLE(hdma);
+    __DSB();
     if (STM32_UART_DMA_IsEnabled(hdma)) {
       return false;
     }
@@ -724,11 +640,10 @@ static bool STM32_UART_TryRestartRxInISR(STM32UART_t* self) {
   return true;
 }
 
-//! 启动单缓冲 DMA RX。
-//! RX DMA 使用 DMA_CIRCULAR，HAL_UARTEx_ReceiveToIdle_DMA() 用 IDLE
-//! 事件驱动数据切分。 调用前必须保证 dma_buff_rx_
-//! 指向的缓冲区在整个接收期间有效。
-err_t STM32UART_SetRxDMA(STM32UART_t* self) {
+//! 内部统一启动环形 DMA RX 路径；from_restart=true 时在启动成功/失败的同一临界区内
+//! 同步释放 rx_restarting_，避免 DMA 已启动且打印日志期间丢弃到达的 RX 中断事件。
+static err_t STM32_UART_StartRxDMA_Internal(STM32UART_t* self,
+                                            bool from_restart) {
   if (self == NULL) {
     LOG_ERROR("UART", "接收DMA配置失败：对象为空");
     return PTR_NULL;
@@ -767,11 +682,8 @@ err_t STM32UART_SetRxDMA(STM32UART_t* self) {
     return self->last_error_;
   }
 
-  if (!STM32_UART_IsDmaAccessible(self->uart_handle_->hdmarx,
-                                  self->dma_buff_rx_.addr_,
-                                  self->dma_buff_rx_.size_) ||
-      !STM32_UART_IsCacheLineAligned(self->dma_buff_rx_.addr_,
-                                     self->dma_buff_rx_.size_)) {
+  if (!STM32_UART_IsRxBufValid(self->uart_handle_->hdmarx,
+                               self->dma_buff_rx_)) {
     self->last_error_ = ARG_ERR;
     LOG_ERROR("UART", "接收DMA配置失败：缓冲区地址或Cache对齐无效");
     return self->last_error_;
@@ -780,6 +692,7 @@ err_t STM32UART_SetRxDMA(STM32UART_t* self) {
   STM32_UART_EnsureRxRecoveryTimer();
 
   if ((self->uart_handle_->RxState != HAL_UART_STATE_READY) ||
+      (self->uart_handle_->hdmarx->State != HAL_DMA_STATE_READY) ||
       STM32_UART_DMA_IsEnabled(self->uart_handle_->hdmarx)) {
     self->last_error_ = BUSY;
     return self->last_error_;
@@ -793,7 +706,7 @@ err_t STM32UART_SetRxDMA(STM32UART_t* self) {
     return self->last_error_;
   }
 
-  /* 清除残留错误/空闲标志，防止启动瞬间被旧标志触发中断。 */
+  /* 清除残留错误/空闲标志并冲刷 RDR，防止启动瞬间被旧标志或脏字节触发。 */
   STM32_UART_ClearRxFlags(self->uart_handle_);
 
   /* 启动前使 RX 缓冲对应的 D-Cache 失效，避免旧脏行回写覆盖 DMA 新数据。 */
@@ -801,29 +714,43 @@ err_t STM32UART_SetRxDMA(STM32UART_t* self) {
                                     self->dma_buff_rx_.size_);
 
   const bool was_enabled = self->rx_enabled_;
-  const uint32_t primask = STM32_UART_TX_Lock();
+  const uint32_t primask = STM32_UART_Lock();
   self->last_rx_pos_ = 0U;
   self->rx_restart_pending_ = false;
   self->rx_enabled_ = true;
   self->last_error_ = OK;
-  STM32_UART_TX_Unlock(primask);
 
   const HAL_StatusTypeDef rx_status = HAL_UARTEx_ReceiveToIdle_DMA(
       self->uart_handle_, (uint8_t*)self->dma_buff_rx_.addr_,
       (uint16_t)self->dma_buff_rx_.size_);
+  err_t err = OK;
   if (rx_status != HAL_OK) {
-    const uint32_t err_lock = STM32_UART_TX_Lock();
     self->rx_enabled_ = was_enabled;
-    self->rx_restart_pending_ = was_enabled;
-    self->last_error_ = (rx_status == HAL_BUSY) ? BUSY : INIT_ERR;
-    STM32_UART_TX_Unlock(err_lock);
+    self->rx_restart_pending_ = was_enabled || from_restart;
+    err = (rx_status == HAL_BUSY) ? BUSY : INIT_ERR;
+    self->last_error_ = err;
+  }
+  if (from_restart) {
+    self->rx_restarting_ = false;
+  }
+  STM32_UART_Unlock(primask);
+
+  if (err != OK) {
     LOG_WARN("UART", "DMA空闲线接收启动失败 HAL状态=%d", (int)rx_status);
-    return self->last_error_;
+    return err;
   }
 
   LOG_DEBUG("UART", "接收DMA启动完成 串口逻辑编号=%u 缓冲区=%u字节",
             (unsigned)self->id_, (unsigned)self->dma_buff_rx_.size_);
   return OK;
+}
+
+//! 启动环形 DMA RX。
+//! RX DMA 使用 DMA_CIRCULAR，HAL_UARTEx_ReceiveToIdle_DMA() 用 IDLE
+//! 事件驱动数据切分。调用前必须保证 dma_buff_rx_
+//! 指向的缓冲区在整个接收期间有效。
+err_t STM32UART_SetRxDMA(STM32UART_t* self) {
+  return STM32_UART_StartRxDMA_Internal(self, false);
 }
 
 //! 仅停止 RX DMA 后重新配置 Receive-To-Idle 循环接收，不触碰同串口 TX DMA。
@@ -840,17 +767,17 @@ err_t STM32UART_RestartRxDMA(STM32UART_t* self) {
   if (__get_IPSR() != 0U) {
     self->rx_restart_pending_ = true;
     self->last_error_ = NOT_SUPPORT;
-    STM32_UART_ScheduleRxRecoveryFromISR();
+    STM32_UART_ScheduleRxRecovery(true);
     return self->last_error_;
   }
 
-  const uint32_t primask = STM32_UART_TX_Lock();
+  const uint32_t primask = STM32_UART_Lock();
   if (self->rx_restarting_) {
-    STM32_UART_TX_Unlock(primask);
+    STM32_UART_Unlock(primask);
     return BUSY;
   }
   self->rx_restarting_ = true;
-  STM32_UART_TX_Unlock(primask);
+  STM32_UART_Unlock(primask);
 
   UART_HandleTypeDef* huart = self->uart_handle_;
   (void)HAL_UART_AbortReceive(huart);
@@ -867,24 +794,24 @@ err_t STM32UART_RestartRxDMA(STM32UART_t* self) {
   }
 
   STM32_UART_ClearRxFlags(huart);
-  const err_t err = STM32UART_SetRxDMA(self);
+  const err_t err = STM32_UART_StartRxDMA_Internal(self, true);
 
-  const uint32_t lock2 = STM32_UART_TX_Lock();
+  const uint32_t lock2 = STM32_UART_Lock();
   self->rx_restarting_ = false;
   if (err != OK) {
     self->rx_restart_pending_ = true;
     self->last_error_ = err;
   }
   const bool need_schedule = (err != OK) || self->rx_restart_pending_;
-  STM32_UART_TX_Unlock(lock2);
+  STM32_UART_Unlock(lock2);
 
   if (need_schedule) {
-    STM32_UART_ScheduleRxRecoveryFromTask();
+    STM32_UART_ScheduleRxRecovery(false);
   }
   return err;
 }
 
-//! 更新单缓冲 RX 用户回调。
+//! 更新环形 RX 用户回调。
 //! 不触碰 DMA 状态，只替换后续 RX 数据片段的处理入口。
 void STM32UART_SetRxCallback(STM32UART_t* self,
                              STM32UART_RxCallback_t callback) {
@@ -896,7 +823,7 @@ void STM32UART_SetRxCallback(STM32UART_t* self,
   LOG_DEBUG("UART", "接收回调%s", callback == NULL ? "已清除" : "已设置");
 }
 
-//! 获取单缓冲 RX 最近一次错误码。
+//! 获取环形 RX 最近一次错误码。
 err_t STM32UART_GetLastError(const STM32UART_t* self) {
   if (self == NULL) {
     return PTR_NULL;
@@ -905,7 +832,7 @@ err_t STM32UART_GetLastError(const STM32UART_t* self) {
   return self->last_error_;
 }
 
-//! 获取单缓冲 RX 累计错误次数。
+//! 获取环形 RX 累计错误次数。
 uint32_t STM32UART_GetRxErrorCount(const STM32UART_t* self) {
   if (self == NULL) {
     return 0U;
@@ -944,11 +871,19 @@ void STM32UART_HandleRxData(STM32UART_t* self, uint8_t* data, size_t size) {
   self->rx_callback_(data, size);
 }
 
-//! 单缓冲 RX 事件处理入口。
-//! 使用 HAL 传入的写入位置（size），把 last_rx_pos_ 到 curr_pos
-//! 的增量切片回调。环形缓冲回绕时会拆成尾部和头部两段分别回调。
-//! last_rx_pos_ == dma_size 表示刚处理过一次 DMA 完成事件，避免同一
-//! 次完成事件随后触发 IDLE 时重复消费整块缓冲。
+//! 失效一段 RX 缓冲的 D-Cache 并递交给用户回调。
+static inline void STM32_UART_DeliverRxSegment(STM32UART_t* uart, uint8_t* data,
+                                               size_t size) {
+  if (size > 0U) {
+    STM32_UART_InvalidateDCacheByAddr(data, size);
+    STM32UART_HandleRxData(uart, data, size);
+  }
+}
+
+//! 环形 DMA RX 事件处理入口。
+//! 使用 HAL 传入的写入位置（size），在临界区内原子计算并推进 last_rx_pos_，
+//! 再于开中断状态下失效 D-Cache 并回调上层；环形缓冲回绕时会拆成尾、头两段。
+//! 建议保持同串口 UART IRQ 与 RX DMA IRQ 同抢占优先级，以保证非重入回调按序执行。
 static void STM32_UART_RX_ISR_Handler(UART_HandleTypeDef* uart_handle,
                                       uint16_t size) {
   ASSERT(uart_handle != NULL);
@@ -962,24 +897,26 @@ static void STM32_UART_RX_ISR_Handler(UART_HandleTypeDef* uart_handle,
     return;
   }
 
+  uint8_t* seg1_ptr = NULL;
+  size_t seg1_len = 0U;
+  uint8_t* seg2_ptr = NULL;
+  size_t seg2_len = 0U;
+
+  const uint32_t primask = STM32_UART_Lock();
   STM32UART_t* uart = stm32_uart_map[id];
   ASSERT(uart != NULL);
   if ((uart == NULL) || (uart->uart_handle_ != uart_handle) ||
       uart->rx_restarting_) {
+    STM32_UART_Unlock(primask);
     return;
   }
 
   uint8_t* rx_buf = (uint8_t*)uart->dma_buff_rx_.addr_;
   const size_t dma_size = uart->dma_buff_rx_.size_;
-  ASSERT(rx_buf != NULL);
-  if (rx_buf == NULL) {
-    uart->last_error_ = PTR_NULL;
-    return;
-  }
-
-  ASSERT(dma_size > 0U);
-  if (dma_size == 0U) {
-    uart->last_error_ = SIZE_ERR;
+  ASSERT((rx_buf != NULL) && (dma_size > 0U));
+  if ((rx_buf == NULL) || (dma_size == 0U)) {
+    uart->last_error_ = (rx_buf == NULL) ? PTR_NULL : SIZE_ERR;
+    STM32_UART_Unlock(primask);
     return;
   }
 
@@ -987,6 +924,7 @@ static void STM32_UART_RX_ISR_Handler(UART_HandleTypeDef* uart_handle,
   ASSERT(curr_pos <= dma_size);
   if (curr_pos > dma_size) {
     uart->last_error_ = OUT_OF_RANGE;
+    STM32_UART_Unlock(primask);
     return;
   }
 
@@ -998,117 +936,92 @@ static void STM32_UART_RX_ISR_Handler(UART_HandleTypeDef* uart_handle,
     last_pos = 0U;
   }
 
-  /* DMA TC reports position dma_size. A repeated IDLE report at the same
-   * position contains no new bytes and must not be delivered twice. */
-  if ((curr_pos == dma_size) && (last_pos == dma_size)) {
-    return;
-  }
-
   if (curr_pos == dma_size) {
+#if defined(HAL_UART_RXEVENT_IDLE)
+    /* 启动/重启后 0 字节收到即触发 IDLE 时，HAL 会因 NDTR==RxXferSize 传入
+     * dma_size；此时 last_pos==0 并非真收到整块数据，必须丢弃避免吐出脏缓冲。 */
+    const bool is_spurious_idle =
+        (last_pos == 0U) &&
+        (HAL_UARTEx_GetRxEventType(uart_handle) == HAL_UART_RXEVENT_IDLE);
+    if (!is_spurious_idle && (last_pos < dma_size)) {
+      seg1_ptr = rx_buf + last_pos;
+      seg1_len = dma_size - last_pos;
+      uart->last_rx_pos_ = dma_size;
+    }
+#else
     if (last_pos < dma_size) {
-      const size_t data_size = dma_size - last_pos;
-      if (data_size > 0U) {
-        STM32_UART_InvalidateDCacheByAddr(rx_buf + last_pos, data_size);
-        STM32UART_HandleRxData(uart, rx_buf + last_pos, data_size);
-      }
+      seg1_ptr = rx_buf + last_pos;
+      seg1_len = dma_size - last_pos;
+      uart->last_rx_pos_ = dma_size;
     }
-    uart->last_rx_pos_ = dma_size;
-    return;
-  }
-
-  /* The first event after TC starts at offset zero. */
-  if (last_pos == dma_size) {
-    last_pos = 0U;
-  }
-
-  if (curr_pos == last_pos) {
-    return;
-  }
-
-  if (curr_pos > last_pos) {
-    const size_t data_size = curr_pos - last_pos;
-    if (data_size > 0U) {
-      STM32_UART_InvalidateDCacheByAddr(rx_buf + last_pos, data_size);
-      STM32UART_HandleRxData(uart, rx_buf + last_pos, data_size);
-    }
+#endif
   } else {
-    const size_t first_part_size = dma_size - last_pos;
-    if (first_part_size > 0U) {
-      STM32_UART_InvalidateDCacheByAddr(rx_buf + last_pos, first_part_size);
-      STM32UART_HandleRxData(uart, rx_buf + last_pos, first_part_size);
+    /* TC 后的首次事件从 0 偏移重新开始计算。 */
+    if (last_pos == dma_size) {
+      last_pos = 0U;
     }
-
-    if (curr_pos > 0U) {
-      const size_t second_part_size = curr_pos;
-      if (second_part_size > 0U) {
-        STM32_UART_InvalidateDCacheByAddr(rx_buf, second_part_size);
-        STM32UART_HandleRxData(uart, rx_buf, second_part_size);
+    if (curr_pos != last_pos) {
+      if (curr_pos > last_pos) {
+        seg1_ptr = rx_buf + last_pos;
+        seg1_len = curr_pos - last_pos;
+      } else {
+        seg1_ptr = rx_buf + last_pos;
+        seg1_len = dma_size - last_pos;
+        seg2_ptr = rx_buf;
+        seg2_len = curr_pos;
       }
+      uart->last_rx_pos_ = curr_pos;
     }
   }
+  STM32_UART_Unlock(primask);
 
-  uart->last_rx_pos_ = curr_pos;
+  if (seg1_len > 0U) {
+    STM32_UART_DeliverRxSegment(uart, seg1_ptr, seg1_len);
+  }
+  if (seg2_len > 0U) {
+    STM32_UART_DeliverRxSegment(uart, seg2_ptr, seg2_len);
+  }
 }
 
-// ==================== 变长帧 DMA TX ====================
+// ==================== 软件双缓冲 DMA TX ====================
 
-//! 初始化变长帧 DMA TX 控制块。
+//! 初始化软件双缓冲 DMA TX 控制块。
 //! 两块软件缓冲轮流作为 DMA 源，允许 DMA 忙时提前填充下一块 pending 数据。
+//! 先完成全部参数与忙状态校验，再写入控制块，避免失败破坏在线对象。
 err_t STM32UARTFrameTx_Init(STM32UARTFrameTx_t* self,
                             UART_HandleTypeDef* uart_handle,
                             BSP_UART_RawData_t dma_buff_0,
                             BSP_UART_RawData_t dma_buff_1,
                             STM32UART_TxCompleteCallback_t callback) {
   if (self == NULL) {
-    LOG_ERROR("UART", "变长帧发送初始化失败：对象为空");
+    LOG_ERROR("UART", "软件双缓冲发送初始化失败：对象为空");
     return PTR_NULL;
   }
 
-  const BSP_UART_t id = (uart_handle != NULL)
-                            ? BSP_UART_get_id(uart_handle->Instance)
-                            : BSP_UART_ID_ERROR;
-  if (BSP_UART_is_valid_id(id) && (stm32_uart_frame_tx_map[id] == self) &&
-      (self->tx_busy_ || (self->pending_size_ != 0U))) {
-    self->last_error_ = BUSY;
-    LOG_WARN("UART", "拒绝变长帧发送初始化：串口逻辑编号=%u 正忙", (unsigned)id);
-    return self->last_error_;
-  }
-
-  self->id_ = (uart_handle != NULL) ? BSP_UART_get_id(uart_handle->Instance)
-                                    : BSP_UART_ID_ERROR;
-  self->last_tx_pos_ = 0U;
-  self->dma_buff_0_ = dma_buff_0;
-  self->dma_buff_1_ = dma_buff_1;
-  self->uart_handle_ = uart_handle;
-  self->tx_callback_ = callback;
-  self->last_error_ = PENDING;
-  self->active_buf_ = 0U;
-  self->pending_size_ = 0U;
-  self->tx_busy_ = false;
-  self->dma_ready_ = false;
-
-  ASSERT(self->uart_handle_ != NULL);
-  if (self->uart_handle_ == NULL) {
+  ASSERT(uart_handle != NULL);
+  if (uart_handle == NULL) {
     self->last_error_ = PTR_NULL;
-    LOG_ERROR("UART", "变长帧发送初始化失败：HAL句柄为空");
+    LOG_ERROR("UART", "发送初始化失败：HAL句柄为空");
     return self->last_error_;
   }
 
-  ASSERT(BSP_UART_is_valid_id(self->id_));
-  if (!BSP_UART_is_valid_id(self->id_)) {
+  const BSP_UART_t id = BSP_UART_get_id(uart_handle->Instance);
+  ASSERT(BSP_UART_is_valid_id(id));
+  if (!BSP_UART_is_valid_id(id)) {
     self->last_error_ = NOT_FOUND;
-    LOG_ERROR("UART", "变长帧发送初始化失败：不支持的UART外设");
+    LOG_ERROR("UART", "发送初始化失败：不支持的UART外设");
     return self->last_error_;
   }
 
-  ASSERT(self->dma_buff_0_.addr_ != NULL);
-  if (self->dma_buff_0_.addr_ == NULL) {
-    self->last_error_ = PTR_NULL;
+  if ((stm32_uart_frame_tx_map[id] == self) &&
+      (self->tx_busy_ || self->tx_filling_ || (self->pending_size_ != 0U))) {
+    self->last_error_ = BUSY;
+    LOG_WARN("UART", "拒绝发送初始化：串口逻辑编号=%u 正忙", (unsigned)id);
     return self->last_error_;
   }
 
-  ASSERT(self->dma_buff_1_.addr_ != NULL);
-  if (self->dma_buff_1_.addr_ == NULL) {
+  ASSERT((dma_buff_0.addr_ != NULL) && (dma_buff_1.addr_ != NULL));
+  if ((dma_buff_0.addr_ == NULL) || (dma_buff_1.addr_ == NULL)) {
     self->last_error_ = PTR_NULL;
     return self->last_error_;
   }
@@ -1116,71 +1029,84 @@ err_t STM32UARTFrameTx_Init(STM32UARTFrameTx_t* self,
   ASSERT(STM32_UART_TX_ValidBuffers(dma_buff_0, dma_buff_1));
   if (!STM32_UART_TX_ValidBuffers(dma_buff_0, dma_buff_1)) {
     self->last_error_ = SIZE_ERR;
-    LOG_ERROR("UART", "变长帧发送初始化失败：DMA缓冲区无效");
+    LOG_ERROR("UART", "发送初始化失败：DMA缓冲区无效");
     return self->last_error_;
   }
 
-  if (stm32_uart_double_buf_tx_map[self->id_] != NULL) {
+  ASSERT((stm32_uart_frame_tx_map[id] == NULL) ||
+         (stm32_uart_frame_tx_map[id] == self));
+  if ((stm32_uart_frame_tx_map[id] != NULL) &&
+      (stm32_uart_frame_tx_map[id] != self)) {
     self->last_error_ = BUSY;
-    LOG_WARN("UART", "拒绝变长帧发送初始化：串口逻辑编号=%u 已被双缓冲发送占用",
-             (unsigned)self->id_);
+    LOG_WARN("UART", "拒绝发送初始化：串口逻辑编号=%u 已被其他对象注册",
+             (unsigned)id);
     return self->last_error_;
   }
 
-  ASSERT((stm32_uart_frame_tx_map[self->id_] == NULL) ||
-         (stm32_uart_frame_tx_map[self->id_] == self));
-  if ((stm32_uart_frame_tx_map[self->id_] != NULL) &&
-      (stm32_uart_frame_tx_map[self->id_] != self)) {
-    self->last_error_ = BUSY;
-    LOG_WARN("UART", "拒绝变长帧发送初始化：串口逻辑编号=%u 已被其他对象注册",
-             (unsigned)self->id_);
-    return self->last_error_;
-  }
-
-  const bool tx_buf_ok =
-      STM32_UART_IsDmaAccessible(self->uart_handle_->hdmatx,
-                                 self->dma_buff_0_.addr_,
-                                 self->dma_buff_0_.size_) &&
-      STM32_UART_IsDmaAccessible(self->uart_handle_->hdmatx,
-                                 self->dma_buff_1_.addr_,
-                                 self->dma_buff_1_.size_) &&
-      STM32_UART_TxBuffersCacheSeparated(self->dma_buff_0_, self->dma_buff_1_);
-  if (!tx_buf_ok) {
+  BSP_UART_RawData_t selected_buf0 = dma_buff_0;
+  BSP_UART_RawData_t selected_buf1 = dma_buff_1;
+  bool used_fallback = false;
+  if (!STM32_UART_IsTxBufsValid(uart_handle->hdmatx, selected_buf0,
+                                selected_buf1)) {
 #if BSP_UART_DMA_FALLBACK_ENABLE
-    if (!STM32_UART_DMA_IsBDMA(self->uart_handle_->hdmatx) &&
-        (self->dma_buff_0_.size_ <= sizeof(stm32_uart_tx_fallback_buf[0][0]))) {
-      self->dma_buff_0_.addr_ = stm32_uart_tx_fallback_buf[self->id_][0];
-      self->dma_buff_1_.addr_ = stm32_uart_tx_fallback_buf[self->id_][1];
-      LOG_WARN("UART",
-               "串口逻辑编号=%u 的TX缓冲不满足DMA/Cache要求，已切换至.axi_ram"
-               "回退缓冲(%u字节)",
-               (unsigned)self->id_, (unsigned)self->dma_buff_0_.size_);
+    if (!STM32_UART_DMA_IsBDMA(uart_handle->hdmatx) &&
+        (selected_buf0.size_ <= sizeof(stm32_uart_tx_fallback_buf[0][0]))) {
+      const BSP_UART_RawData_t fb0 = {stm32_uart_tx_fallback_buf[id][0],
+                                      selected_buf0.size_};
+      const BSP_UART_RawData_t fb1 = {stm32_uart_tx_fallback_buf[id][1],
+                                      selected_buf1.size_};
+      if (!STM32_UART_IsTxBufsValid(uart_handle->hdmatx, fb0, fb1)) {
+        self->last_error_ = ARG_ERR;
+        LOG_ERROR("UART",
+                  "发送初始化失败：.axi_ram回退缓冲不可被DMA访问，请检查链接脚本");
+        return self->last_error_;
+      }
+      selected_buf0 = fb0;
+      selected_buf1 = fb1;
+      used_fallback = true;
     } else {
       self->last_error_ = ARG_ERR;
-      LOG_ERROR("UART",
-                "变长帧发送初始化失败：DMA缓冲区地址或Cache对齐无效");
+      LOG_ERROR("UART", "发送初始化失败：DMA缓冲区地址或Cache对齐无效");
       return self->last_error_;
     }
 #else
     self->last_error_ = ARG_ERR;
-    LOG_ERROR("UART", "变长帧发送初始化失败：DMA缓冲区地址或Cache对齐无效");
+    LOG_ERROR("UART", "发送初始化失败：DMA缓冲区地址或Cache对齐无效");
     return self->last_error_;
 #endif
   }
 
-  stm32_uart_frame_tx_map[self->id_] = self;
+  const uint32_t primask = STM32_UART_Lock();
+  self->id_ = id;
+  self->dma_buff_0_ = selected_buf0;
+  self->dma_buff_1_ = selected_buf1;
+  self->uart_handle_ = uart_handle;
+  self->tx_callback_ = callback;
+  self->active_buf_ = 0U;
+  self->pending_size_ = 0U;
+  self->tx_busy_ = false;
+  self->tx_filling_ = false;
+  self->dma_ready_ = false;
+  stm32_uart_frame_tx_map[id] = self;
   self->last_error_ = OK;
-  LOG_DEBUG("UART", "变长帧发送初始化完成 串口逻辑编号=%u 缓冲区=%u字节",
-            (unsigned)self->id_, (unsigned)self->dma_buff_0_.size_);
-  return self->last_error_;
+  STM32_UART_Unlock(primask);
+
+  if (used_fallback) {
+    LOG_WARN("UART",
+             "串口逻辑编号=%u 的TX缓冲不满足DMA/Cache要求，已切换至.axi_ram"
+             "回退缓冲(%u字节)",
+             (unsigned)id, (unsigned)selected_buf0.size_);
+  }
+  LOG_DEBUG("UART", "软件双缓冲发送初始化完成 串口逻辑编号=%u 缓冲区=%u字节",
+            (unsigned)id, (unsigned)selected_buf0.size_);
+  return OK;
 }
 
-//! 配置变长帧 TX 的 DMA 通道。
-//! TX DMA 使用 DMA_NORMAL，每次 Flush 只发送当前 active buffer 的 pending
-//! 数据。
+//! 配置软件双缓冲 TX 的 DMA 通道。
+//! TX DMA 使用 DMA_NORMAL，每次 Flush 只发送当前 active buffer 的 pending 数据。
 err_t STM32UARTFrameTx_SetTxDMA(STM32UARTFrameTx_t* self) {
   if (self == NULL) {
-    LOG_ERROR("UART", "变长帧发送DMA配置失败：对象为空");
+    LOG_ERROR("UART", "发送DMA配置失败：对象为空");
     return PTR_NULL;
   }
 
@@ -1201,20 +1127,14 @@ err_t STM32UARTFrameTx_SetTxDMA(STM32UARTFrameTx_t* self) {
     return self->last_error_;
   }
 
-  if (!STM32_UART_IsDmaAccessible(self->uart_handle_->hdmatx,
-                                  self->dma_buff_0_.addr_,
-                                  self->dma_buff_0_.size_) ||
-      !STM32_UART_IsDmaAccessible(self->uart_handle_->hdmatx,
-                                  self->dma_buff_1_.addr_,
-                                  self->dma_buff_1_.size_) ||
-      !STM32_UART_TxBuffersCacheSeparated(self->dma_buff_0_,
-                                          self->dma_buff_1_)) {
+  if (!STM32_UART_IsTxBufsValid(self->uart_handle_->hdmatx, self->dma_buff_0_,
+                                self->dma_buff_1_)) {
     self->last_error_ = ARG_ERR;
-    LOG_ERROR("UART", "变长帧发送DMA配置失败：缓冲区地址或Cache对齐无效");
+    LOG_ERROR("UART", "发送DMA配置失败：缓冲区地址或Cache对齐无效");
     return self->last_error_;
   }
 
-  if (self->tx_busy_ || (self->pending_size_ != 0U) ||
+  if (self->tx_busy_ || self->tx_filling_ || (self->pending_size_ != 0U) ||
       (self->uart_handle_->gState != HAL_UART_STATE_READY) ||
       (self->uart_handle_->hdmatx->State != HAL_DMA_STATE_READY)) {
     self->last_error_ = BUSY;
@@ -1227,29 +1147,31 @@ err_t STM32UARTFrameTx_SetTxDMA(STM32UARTFrameTx_t* self) {
   VERIFY(dma_status == HAL_OK);
   if (dma_status != HAL_OK) {
     self->last_error_ = INIT_ERR;
-    LOG_ERROR("UART", "变长帧发送DMA初始化失败 HAL状态=%d",
-              (int)dma_status);
+    LOG_ERROR("UART", "发送DMA初始化失败 HAL状态=%d", (int)dma_status);
     return self->last_error_;
   }
 
+  const uint32_t primask = STM32_UART_Lock();
   self->active_buf_ = 0U;
   self->pending_size_ = 0U;
   self->tx_busy_ = false;
-
+  self->tx_filling_ = false;
   self->dma_ready_ = true;
   self->last_error_ = OK;
-  LOG_DEBUG("UART", "变长帧发送DMA就绪 串口逻辑编号=%u", (unsigned)self->id_);
-  return self->last_error_;
+  STM32_UART_Unlock(primask);
+
+  LOG_DEBUG("UART", "发送DMA就绪 串口逻辑编号=%u", (unsigned)self->id_);
+  return OK;
 }
 
 //! 写入一帧 TX 数据。
 //! DMA 空闲时写入 active buffer 并立即启动发送；DMA
-//! 忙时写入另一块缓冲等待完成回调续发。 只保留一块 pending 缓冲；已满时返回
-//! BUSY，不覆盖已接受的帧。
+//! 忙时写入另一块缓冲等待完成回调续发。通过 tx_filling_ 将 memcpy 与
+//! CleanDCache 移出全局关中断区间，降低高优先级中断延迟。
 err_t STM32UARTFrameTx_Write(STM32UARTFrameTx_t* self, const uint8_t* data,
                              size_t size) {
   if (self == NULL) {
-    LOG_ERROR("UART", "变长帧写入失败：对象为空");
+    LOG_ERROR("UART", "发送写入失败：对象为空");
     return PTR_NULL;
   }
 
@@ -1271,16 +1193,17 @@ err_t STM32UARTFrameTx_Write(STM32UARTFrameTx_t* self, const uint8_t* data,
     return self->last_error_;
   }
 
-  const uint32_t primask = STM32_UART_TX_Lock();
-  if (!self->dma_ready_ || (self->pending_size_ != 0U)) {
+  const uint32_t primask = STM32_UART_Lock();
+  if (!self->dma_ready_ || self->tx_filling_ || (self->pending_size_ != 0U)) {
     const err_t err = self->dma_ready_ ? BUSY : STATE_ERR;
-    if (self->dma_ready_ && !self->tx_busy_) {
+    if (self->dma_ready_ && !self->tx_busy_ && !self->tx_filling_ &&
+        (self->pending_size_ != 0U)) {
       // 上次 ISR 续发失败时先重试旧帧，本次新帧仍返回 BUSY，避免重复入队。
       (void)STM32UARTFrameTx_Flush(self);
     }
     self->last_error_ = err;
-    STM32_UART_TX_Unlock(primask);
-    LOG_DEBUG("UART", "变长帧写入暂缓 串口逻辑编号=%u 长度=%u字节 错误码=%d",
+    STM32_UART_Unlock(primask);
+    LOG_DEBUG("UART", "发送写入暂缓 串口逻辑编号=%u 长度=%u字节 错误码=%d",
               (unsigned)self->id_, (unsigned)size, (int)err);
     return err;
   }
@@ -1289,22 +1212,34 @@ err_t STM32UARTFrameTx_Write(STM32UARTFrameTx_t* self, const uint8_t* data,
       self->tx_busy_ ? (uint8_t)(1U - self->active_buf_) : self->active_buf_;
   void* buf_addr =
       (fill_buf == 0U) ? self->dma_buff_0_.addr_ : self->dma_buff_1_.addr_;
+  self->tx_filling_ = true;
+  STM32_UART_Unlock(primask);
 
+  /* 在开中断状态下完成内存拷贝与 D-Cache 刷回，缩短关中断窗口。 */
   memcpy(buf_addr, data, size);
-  self->pending_size_ = size;
+  STM32_UART_CleanDCacheByAddr(buf_addr, size);
 
-  const err_t err = self->tx_busy_ ? OK : STM32UARTFrameTx_Flush(self);
-  if (err != OK) {
-    // 返回失败表示本次写入未被接受，调用方可以安全重试。
-    self->pending_size_ = 0U;
+  const uint32_t commit_lock = STM32_UART_Lock();
+  self->tx_filling_ = false;
+  err_t err = OK;
+  if (!self->dma_ready_) {
+    err = STATE_ERR;
+  } else {
+    self->pending_size_ = size;
+    err = self->tx_busy_ ? OK : STM32UARTFrameTx_Flush(self);
+    if (err != OK) {
+      // 返回失败表示本次写入未被接受，调用方可以安全重试。
+      self->pending_size_ = 0U;
+    }
   }
   self->last_error_ = err;
-  STM32_UART_TX_Unlock(primask);
+  STM32_UART_Unlock(commit_lock);
+
   if (err == OK) {
-    LOG_TRACE("UART", "变长帧发送已提交 串口逻辑编号=%u 长度=%u字节", (unsigned)self->id_,
-              (unsigned)size);
+    LOG_TRACE("UART", "发送已提交 串口逻辑编号=%u 长度=%u字节",
+              (unsigned)self->id_, (unsigned)size);
   } else {
-    LOG_WARN("UART", "变长帧发送失败 串口逻辑编号=%u 长度=%u字节 错误码=%d",
+    LOG_WARN("UART", "发送失败 串口逻辑编号=%u 长度=%u字节 错误码=%d",
              (unsigned)self->id_, (unsigned)size, (int)err);
   }
   return err;
@@ -1318,7 +1253,7 @@ err_t STM32UARTFrameTx_Flush(STM32UARTFrameTx_t* self) {
     return PTR_NULL;
   }
 
-  const uint32_t primask = STM32_UART_TX_Lock();
+  const uint32_t primask = STM32_UART_Lock();
   err_t err = OK;
   if (!self->dma_ready_) {
     err = STATE_ERR;
@@ -1342,11 +1277,11 @@ err_t STM32UARTFrameTx_Flush(STM32UARTFrameTx_t* self) {
   }
 
   self->last_error_ = err;
-  STM32_UART_TX_Unlock(primask);
+  STM32_UART_Unlock(primask);
   return err;
 }
 
-//! 更新变长帧 TX 完成回调。
+//! 更新软件双缓冲 TX 完成回调。
 //! 不影响正在进行的 DMA 发送，只改变后续完成事件通知对象。
 void STM32UARTFrameTx_SetTxCompleteCallback(
     STM32UARTFrameTx_t* self, STM32UART_TxCompleteCallback_t callback) {
@@ -1357,7 +1292,7 @@ void STM32UARTFrameTx_SetTxCompleteCallback(
   self->tx_callback_ = callback;
 }
 
-//! 获取变长帧 TX 最近一次错误码。
+//! 获取软件双缓冲 TX 最近一次错误码。
 err_t STM32UARTFrameTx_GetLastError(const STM32UARTFrameTx_t* self) {
   if (self == NULL) {
     return PTR_NULL;
@@ -1374,9 +1309,9 @@ void STM32UARTFrameTx_HandleTxComplete(STM32UARTFrameTx_t* self) {
     return;
   }
 
-  const uint32_t primask = STM32_UART_TX_Lock();
+  const uint32_t primask = STM32_UART_Lock();
   if (!self->tx_busy_) {
-    STM32_UART_TX_Unlock(primask);
+    STM32_UART_Unlock(primask);
     return;
   }
 
@@ -1387,368 +1322,10 @@ void STM32UARTFrameTx_HandleTxComplete(STM32UARTFrameTx_t* self) {
     (void)STM32UARTFrameTx_Flush(self);
   }
   STM32UART_TxCompleteCallback_t callback = self->tx_callback_;
-  STM32_UART_TX_Unlock(primask);
+  STM32_UART_Unlock(primask);
 
   if (callback != NULL) {
     callback();
-  }
-}
-
-// ==================== 硬件双缓冲 DMA TX ====================
-
-//! 从 DMA Parent 反查硬件 DBM 对象；只接管本对象的 TX Stream。
-static STM32UARTDoubleBufTx_t* STM32_UART_DBM_GetObject(
-    DMA_HandleTypeDef* hdma) {
-  if ((hdma == NULL) || (hdma->Parent == NULL)) {
-    return NULL;
-  }
-
-  UART_HandleTypeDef* huart = (UART_HandleTypeDef*)hdma->Parent;
-  const BSP_UART_t id = BSP_UART_get_id(huart->Instance);
-  if (!BSP_UART_is_valid_id(id) || (huart->hdmatx != hdma)) {
-    return NULL;
-  }
-  return stm32_uart_double_buf_tx_map[id];
-}
-
-//! M0/M1 完成共用入口。HAL 已清 TC 标志，CT 此时指向下一页。
-static void STM32_UART_DBM_Complete(DMA_HandleTypeDef* hdma) {
-  STM32UARTDoubleBufTx_t* self = STM32_UART_DBM_GetObject(hdma);
-  if ((self != NULL) && (hdma->ErrorCode == HAL_DMA_ERROR_NONE)) {
-    STM32UARTDoubleBufTx_HandleTxComplete(self);
-  }
-}
-
-//! 错误时先关闭请求和中断，不在 ISR 中调用依赖 HAL tick 的阻塞 Abort。
-//! 任务重新调用 SetTxDMA 恢复；只改变 TX 状态，RX 继续运行。
-static void STM32_UART_DBM_Error(DMA_HandleTypeDef* hdma) {
-  STM32UARTDoubleBufTx_t* self = STM32_UART_DBM_GetObject(hdma);
-  if (self == NULL) {
-    return;
-  }
-
-  CLEAR_BIT(self->uart_handle_->Instance->CR3, USART_CR3_DMAT);
-  STM32_UART_DMA_DisableAllIT(hdma);
-  __HAL_DMA_DISABLE(hdma);
-  // HAL 的 DMA 错误分支只在 TE 时复位状态；FE/DME 进入本回调时 State 仍为 BUSY
-  // 且持锁。 流已被上面停止，这里补齐复位，任务侧 SetTxDMA + Flush
-  // 的恢复路径才能走通。
-  hdma->State = HAL_DMA_STATE_READY;
-  __HAL_UNLOCK(hdma);
-  self->uart_handle_->ErrorCode |= HAL_UART_ERROR_DMA;
-  self->uart_handle_->TxXferCount = 0U;
-  self->uart_handle_->gState = HAL_UART_STATE_READY;
-  self->tx_busy_ = false;
-  self->dma_ready_ = false;
-  self->last_error_ = FAILED;
-}
-
-//! 只绑定对象和两块硬件页；启动前由调用方填充两页，或使用 Write 同步填充。
-err_t STM32UARTDoubleBufTx_Init(STM32UARTDoubleBufTx_t* self,
-                                UART_HandleTypeDef* uart_handle,
-                                BSP_UART_RawData_t dma_buff_0,
-                                BSP_UART_RawData_t dma_buff_1,
-                                STM32UART_TxRefillCallback_t callback) {
-  if (self == NULL) {
-    LOG_ERROR("UART", "双缓冲发送初始化失败：对象为空");
-    return PTR_NULL;
-  }
-  if ((uart_handle == NULL) || (dma_buff_0.addr_ == NULL) ||
-      (dma_buff_1.addr_ == NULL)) {
-    self->last_error_ = PTR_NULL;
-    LOG_ERROR("UART", "双缓冲发送初始化失败：句柄或缓冲区为空");
-    return self->last_error_;
-  }
-
-  const BSP_UART_t id = BSP_UART_get_id(uart_handle->Instance);
-  if (!BSP_UART_is_valid_id(id)) {
-    self->last_error_ = NOT_FOUND;
-    LOG_ERROR("UART", "双缓冲发送初始化失败：不支持的UART外设");
-    return self->last_error_;
-  }
-  if (!STM32_UART_TX_ValidBuffers(dma_buff_0, dma_buff_1)) {
-    self->last_error_ = SIZE_ERR;
-    LOG_ERROR("UART", "双缓冲发送初始化失败：DMA缓冲区无效");
-    return self->last_error_;
-  }
-  if (!STM32_UART_IsDmaAccessible(uart_handle->hdmatx, dma_buff_0.addr_,
-                                  dma_buff_0.size_) ||
-      !STM32_UART_IsDmaAccessible(uart_handle->hdmatx, dma_buff_1.addr_,
-                                  dma_buff_1.size_) ||
-      !STM32_UART_TxBuffersCacheSeparated(dma_buff_0, dma_buff_1)) {
-    self->last_error_ = ARG_ERR;
-    LOG_ERROR("UART",
-              "双缓冲发送初始化失败：缓冲区必须位于DMA可访问区且按Cache line"
-              "对齐隔离");
-    return self->last_error_;
-  }
-  if ((stm32_uart_frame_tx_map[id] != NULL) ||
-      ((stm32_uart_double_buf_tx_map[id] != NULL) &&
-       ((stm32_uart_double_buf_tx_map[id] != self) || self->tx_busy_))) {
-    self->last_error_ = BUSY;
-    LOG_WARN("UART", "拒绝双缓冲发送初始化：串口逻辑编号=%u 正忙", (unsigned)id);
-    return self->last_error_;
-  }
-
-  self->id_ = id;
-  self->dma_buff_0_ = dma_buff_0;
-  self->dma_buff_1_ = dma_buff_1;
-  self->uart_handle_ = uart_handle;
-  self->tx_callback_ = callback;
-  self->active_buf_ = 0U;
-  self->tx_busy_ = false;
-  self->dma_ready_ = false;
-  stm32_uart_double_buf_tx_map[id] = self;
-  self->last_error_ = OK;
-  LOG_DEBUG("UART", "双缓冲发送初始化完成 串口逻辑编号=%u 每页=%u字节", (unsigned)id,
-           (unsigned)self->dma_buff_0_.size_);
-  return self->last_error_;
-}
-
-//! 配置双缓冲 TX 的 DMA 通道。
-//! 硬件 DBM 强制循环，M0/M1 共用同一个页长；配置后保持停止，Flush 再启动。
-err_t STM32UARTDoubleBufTx_SetTxDMA(STM32UARTDoubleBufTx_t* self) {
-  if (self == NULL) {
-    LOG_ERROR("UART", "双缓冲发送DMA配置失败：对象为空");
-    return PTR_NULL;
-  }
-  UART_HandleTypeDef* huart = self->uart_handle_;
-  if ((huart == NULL) || (huart->hdmatx == NULL) ||
-      (huart->hdmatx->Instance == NULL)) {
-    self->last_error_ = PTR_NULL;
-    return self->last_error_;
-  }
-  if (!BSP_UART_is_valid_id(self->id_) ||
-      (stm32_uart_double_buf_tx_map[self->id_] != self)) {
-    self->last_error_ = STATE_ERR;
-    return self->last_error_;
-  }
-  if (!STM32_UART_TX_ValidBuffers(self->dma_buff_0_, self->dma_buff_1_)) {
-    self->last_error_ = SIZE_ERR;
-    return self->last_error_;
-  }
-  if (!STM32_UART_IsDmaAccessible(huart->hdmatx, self->dma_buff_0_.addr_,
-                                  self->dma_buff_0_.size_) ||
-      !STM32_UART_IsDmaAccessible(huart->hdmatx, self->dma_buff_1_.addr_,
-                                  self->dma_buff_1_.size_) ||
-      !STM32_UART_TxBuffersCacheSeparated(self->dma_buff_0_,
-                                          self->dma_buff_1_)) {
-    self->last_error_ = ARG_ERR;
-    LOG_ERROR("UART", "双缓冲发送DMA配置失败：缓冲区地址或Cache对齐无效");
-    return self->last_error_;
-  }
-  if (((huart->Init.Mode & UART_MODE_TX) != UART_MODE_TX) ||
-      ((huart->Init.WordLength == UART_WORDLENGTH_9B) &&
-       (huart->Init.Parity == UART_PARITY_NONE))) {
-    self->last_error_ = NOT_SUPPORT;
-    return self->last_error_;
-  }
-
-  DMA_HandleTypeDef* hdma = huart->hdmatx;
-  if (self->tx_busy_ || (huart->gState != HAL_UART_STATE_READY) ||
-      STM32_UART_DMA_IsEnabled(hdma)) {
-    self->last_error_ = BUSY;
-    return self->last_error_;
-  }
-
-  self->dma_ready_ = false;
-  CLEAR_BIT(huart->Instance->CR3, USART_CR3_DMAT);
-  hdma->Init.Direction = DMA_MEMORY_TO_PERIPH;
-  hdma->Init.PeriphInc = DMA_PINC_DISABLE;
-  hdma->Init.MemInc = DMA_MINC_ENABLE;
-  hdma->Init.PeriphDataAlignment = DMA_PDATAALIGN_BYTE;
-  hdma->Init.MemDataAlignment = DMA_MDATAALIGN_BYTE;
-  hdma->Init.Mode = DMA_CIRCULAR;
-  if (!STM32_UART_DMA_IsBDMA(hdma)) {
-    hdma->Init.FIFOMode = DMA_FIFOMODE_DISABLE;
-  }
-  const HAL_StatusTypeDef dma_status = HAL_DMA_Init(hdma);
-  VERIFY(dma_status == HAL_OK);
-  if (dma_status != HAL_OK) {
-    self->last_error_ = INIT_ERR;
-    return self->last_error_;
-  }
-
-  hdma->Parent = huart;
-  hdma->XferCpltCallback = STM32_UART_DBM_Complete;
-  hdma->XferM1CpltCallback = STM32_UART_DBM_Complete;
-  hdma->XferHalfCpltCallback = NULL;
-  hdma->XferM1HalfCpltCallback = NULL;
-  hdma->XferErrorCallback = STM32_UART_DBM_Error;
-  hdma->XferAbortCallback = NULL;
-  STM32_UART_DMA_DisableAllIT(hdma);
-  STM32_UART_DMA_ConfigDoubleBuffer(
-      hdma, (uint32_t)(uintptr_t)STM32_UART_TxDataReg(huart),
-      (uint32_t)(uintptr_t)self->dma_buff_0_.addr_,
-      (uint32_t)(uintptr_t)self->dma_buff_1_.addr_,
-      (uint32_t)self->dma_buff_0_.size_);
-  self->active_buf_ = 0U;
-  self->dma_ready_ = true;
-  self->last_error_ = OK;
-  LOG_DEBUG("UART", "双缓冲发送DMA就绪 串口逻辑编号=%u 每页=%u字节", (unsigned)self->id_,
-           (unsigned)self->dma_buff_0_.size_);
-  return self->last_error_;
-}
-
-//! 空闲时用同一个完整页初始化 M0/M1；运行时只允许完成回调填充空闲页。
-err_t STM32UARTDoubleBufTx_Write(STM32UARTDoubleBufTx_t* self,
-                                 const uint8_t* data, size_t size) {
-  if (self == NULL) {
-    LOG_ERROR("UART", "双缓冲发送写入失败：对象为空");
-    return PTR_NULL;
-  }
-  if (data == NULL) {
-    self->last_error_ = PTR_NULL;
-    return self->last_error_;
-  }
-  if ((size == 0U) || (size != self->dma_buff_0_.size_)) {
-    self->last_error_ = SIZE_ERR;
-    return self->last_error_;
-  }
-
-  const uint32_t primask = STM32_UART_TX_Lock();
-  err_t err;
-  if (!self->dma_ready_ || self->tx_busy_) {
-    err = self->dma_ready_ ? BUSY : STATE_ERR;
-  } else {
-    memcpy(self->dma_buff_0_.addr_, data, size);
-    memcpy(self->dma_buff_1_.addr_, data, size);
-    err = STM32UARTDoubleBufTx_Flush(self);
-  }
-  self->last_error_ = err;
-  STM32_UART_TX_Unlock(primask);
-  if (err == OK) {
-    LOG_TRACE("UART", "双缓冲发送已启动 串口逻辑编号=%u 每页=%u字节", (unsigned)self->id_,
-              (unsigned)size);
-  } else {
-    LOG_WARN("UART", "双缓冲发送失败 串口逻辑编号=%u 每页=%u字节 错误码=%d", (unsigned)self->id_,
-             (unsigned)size, (int)err);
-  }
-  return err;
-}
-
-//! 使用 HAL DMAEx 启动真正 DBM；不使用会清除 DBM 的 HAL_UART_Transmit_DMA。
-err_t STM32UARTDoubleBufTx_Flush(STM32UARTDoubleBufTx_t* self) {
-  if (self == NULL) {
-    return PTR_NULL;
-  }
-
-  const uint32_t primask = STM32_UART_TX_Lock();
-  err_t err = OK;
-  UART_HandleTypeDef* huart = self->uart_handle_;
-  if (!self->dma_ready_) {
-    err = STATE_ERR;
-  } else if (self->tx_busy_ || (huart->gState != HAL_UART_STATE_READY) ||
-             (huart->hdmatx->State != HAL_DMA_STATE_READY) ||
-             STM32_UART_DMA_IsEnabled(huart->hdmatx)) {
-    err = BUSY;
-  } else {
-    CLEAR_BIT(huart->Instance->CR3, USART_CR3_DMAT);
-    STM32_UART_DMA_ClearCurrentTarget(huart->hdmatx);
-    STM32_UART_CleanDCacheByAddr(self->dma_buff_0_.addr_,
-                                 self->dma_buff_0_.size_);
-    STM32_UART_CleanDCacheByAddr(self->dma_buff_1_.addr_,
-                                 self->dma_buff_1_.size_);
-    __DMB();
-    self->active_buf_ = 0U;
-    self->tx_busy_ = true;
-    const HAL_StatusTypeDef status = HAL_DMAEx_MultiBufferStart_IT(
-        huart->hdmatx, (uint32_t)(uintptr_t)self->dma_buff_0_.addr_,
-        (uint32_t)(uintptr_t)STM32_UART_TxDataReg(huart),
-        (uint32_t)(uintptr_t)self->dma_buff_1_.addr_,
-        (uint32_t)self->dma_buff_0_.size_);
-    if (status == HAL_OK) {
-      huart->pTxBuffPtr = (uint8_t*)self->dma_buff_0_.addr_;
-      huart->TxXferSize = (uint16_t)self->dma_buff_0_.size_;
-      huart->TxXferCount = huart->TxXferSize;
-      huart->gState = HAL_UART_STATE_BUSY_TX;
-      STM32_UART_ClearTcFlag(huart);
-      SET_BIT(huart->Instance->CR3, USART_CR3_DMAT);
-    } else {
-      self->tx_busy_ = false;
-      err = (status == HAL_BUSY) ? BUSY : FAILED;
-    }
-  }
-  self->last_error_ = err;
-  STM32_UART_TX_Unlock(primask);
-  return err;
-}
-
-//! 显式停止连续流。停止不是页边界操作，不保证最后一页完整。
-err_t STM32UARTDoubleBufTx_Stop(STM32UARTDoubleBufTx_t* self) {
-  if (self == NULL) {
-    LOG_ERROR("UART", "双缓冲发送停止失败：对象为空");
-    return PTR_NULL;
-  }
-  if ((__get_IPSR() != 0U) || (__get_PRIMASK() != 0U) ||
-      (__get_BASEPRI() != 0U)) {
-    self->last_error_ = NOT_SUPPORT;
-    return self->last_error_;
-  }
-  if (!self->dma_ready_) {
-    self->last_error_ = STATE_ERR;
-    return self->last_error_;
-  }
-
-  UART_HandleTypeDef* huart = self->uart_handle_;
-  const uint32_t primask = STM32_UART_TX_Lock();
-  if (!self->tx_busy_) {
-    self->last_error_ = OK;
-    STM32_UART_TX_Unlock(primask);
-    return OK;
-  }
-  CLEAR_BIT(huart->Instance->CR3, USART_CR3_DMAT);
-  STM32_UART_DMA_DisableAllIT(huart->hdmatx);
-  self->dma_ready_ = false;
-  STM32_UART_TX_Unlock(primask);
-
-  const HAL_StatusTypeDef status = HAL_DMA_Abort(huart->hdmatx);
-  if (status != HAL_OK) {
-    self->tx_busy_ = false;
-    huart->gState = HAL_UART_STATE_READY;
-    self->last_error_ = (status == HAL_TIMEOUT) ? TIMEOUT : FAILED;
-    LOG_ERROR("UART", "双缓冲发送停止失败 串口逻辑编号=%u HAL状态=%d",
-              (unsigned)self->id_, (int)status);
-    return self->last_error_;
-  }
-  huart->TxXferCount = 0U;
-  huart->gState = HAL_UART_STATE_READY;
-  self->tx_busy_ = false;
-  self->dma_ready_ = true;
-  self->last_error_ = OK;
-  LOG_DEBUG("UART", "双缓冲发送已停止 串口逻辑编号=%u", (unsigned)self->id_);
-  return self->last_error_;
-}
-
-void STM32UARTDoubleBufTx_SetTxCompleteCallback(
-    STM32UARTDoubleBufTx_t* self, STM32UART_TxRefillCallback_t callback) {
-  if (self != NULL) {
-    const uint32_t primask = STM32_UART_TX_Lock();
-    self->tx_callback_ = callback;
-    STM32_UART_TX_Unlock(primask);
-  }
-}
-
-err_t STM32UARTDoubleBufTx_GetLastError(const STM32UARTDoubleBufTx_t* self) {
-  return (self == NULL) ? PTR_NULL : self->last_error_;
-}
-
-//! 硬件已经切页，不重启 DMA，也不手工翻转 CT；用户回调只能写刚完成的页。
-void STM32UARTDoubleBufTx_HandleTxComplete(STM32UARTDoubleBufTx_t* self) {
-  if ((self == NULL) || !self->tx_busy_) {
-    return;
-  }
-  const uint8_t ct = STM32_UART_DMA_GetCurrentTarget(self->uart_handle_->hdmatx);
-  __DMB();
-  self->active_buf_ = ct;
-  // CT=0 表示DMA切换到了M0，说明M1刚完成
-  // CT=1 表示DMA切换到了M1，说明M0刚完成
-  BSP_UART_RawData_t completed =
-      (ct == 0U) ? self->dma_buff_1_ : self->dma_buff_0_;
-  if (self->tx_callback_ != NULL) {
-    self->tx_callback_((uint8_t*)completed.addr_, completed.size_);
-    STM32_UART_CleanDCacheByAddr(completed.addr_, completed.size_);
-    __DMB();
   }
 }
 
@@ -1772,8 +1349,8 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef* huart, uint16_t size) {
   }
 }
 
-//! HAL UART TC 完成回调，只分发变长帧 TX。
-//! 反查变长帧 TX 控制块并推进发送状态；未注册对象时静默返回。
+//! HAL UART TC 完成回调，分发软件双缓冲 TX 完成事件。
+//! 反查 TX 控制块并推进发送状态；未注册对象时静默返回。
 void HAL_UART_TxCpltCallback(UART_HandleTypeDef* huart) {
   if (huart == NULL) {
     return;
@@ -1791,10 +1368,10 @@ void HAL_UART_TxCpltCallback(UART_HandleTypeDef* huart) {
 }
 
 //! HAL UART 错误回调。
-//! RX 错误会使 HAL 停止接收：突发限流内直接在 ISR 中非阻塞恢复循环接收，
+//! RX 错误会使 HAL 停止接收：突发限流内直接在 ISR 中非阻塞恢复环形接收，
 //! 连续故障或 DMA 尚未停稳时记录错误并启动定时器在任务上下文中冷却重试，
 //! 避免高频误码引发中断风暴，同时也不影响同串口 TX 传输。
-//! 变长帧 TX 侧错误时仅在 TX DMA 已物理停止且 TCIE 未挂起时回收 tx_busy_。
+//! TX 侧错误时仅在 TX DMA 已物理停止且 TCIE 未挂起时回收 tx_busy_。
 void HAL_UART_ErrorCallback(UART_HandleTypeDef* huart) {
   if (huart == NULL) {
     return;
@@ -1806,47 +1383,64 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef* huart) {
   }
 
   STM32UART_t* rx = stm32_uart_map[id];
-  if ((rx != NULL) && (rx->uart_handle_ == huart) && rx->rx_enabled_) {
-    if (rx->rx_restarting_) {
-      rx->last_error_ = FAILED;
-      rx->rx_restart_pending_ = true;
-    } else {
-      const bool rx_stopped =
-          (huart->RxState == HAL_UART_STATE_READY) ||
-          ((huart->Instance->CR3 & USART_CR3_DMAR) == 0U);
-      if (rx_stopped) {
-        rx->rx_error_count_++;
-        const uint32_t now = HAL_GetTick();
-        if ((now - rx->rx_err_window_tick_) >= BSP_UART_RX_ERR_WINDOW_MS) {
-          rx->rx_err_window_tick_ = now;
-          rx->rx_err_burst_count_ = 0U;
-        }
-        if (rx->rx_err_burst_count_ < UINT8_MAX) {
-          rx->rx_err_burst_count_++;
-        }
+  bool need_schedule_rx = false;
+  if ((rx != NULL) && (rx->uart_handle_ == huart)) {
+    const uint32_t rx_lock = STM32_UART_Lock();
+    if (rx->rx_enabled_) {
+      if (rx->rx_restarting_) {
+        rx->last_error_ = FAILED;
+        rx->rx_restart_pending_ = true;
+      } else {
+        const bool rx_stopped =
+            (huart->RxState == HAL_UART_STATE_READY) ||
+            ((huart->Instance->CR3 & USART_CR3_DMAR) == 0U);
+        if (rx_stopped) {
+          rx->rx_error_count_++;
+          const uint32_t now = HAL_GetTick();
+          if ((now - rx->rx_err_window_tick_) >= BSP_UART_RX_ERR_WINDOW_MS) {
+            rx->rx_err_window_tick_ = now;
+            rx->rx_err_burst_count_ = 0U;
+          }
+          if (rx->rx_err_burst_count_ < UINT8_MAX) {
+            rx->rx_err_burst_count_++;
+          }
 
-        const bool recovered =
-            (rx->rx_err_burst_count_ <= BSP_UART_RX_ISR_BURST_LIMIT) &&
-            STM32_UART_TryRestartRxInISR(rx);
-        if (!recovered) {
-          STM32_UART_ClearRxInterrupts(huart);
-          rx->last_error_ = FAILED;
-          rx->rx_restart_pending_ = true;
-          STM32_UART_ScheduleRxRecoveryFromISR();
+          const bool recovered =
+              (rx->rx_err_burst_count_ <= BSP_UART_RX_ISR_BURST_LIMIT) &&
+              STM32_UART_TryRestartRxInISR(rx);
+          if (!recovered) {
+            STM32_UART_ClearRxInterrupts(huart);
+            rx->last_error_ = FAILED;
+            rx->rx_restart_pending_ = true;
+            need_schedule_rx = true;
+          }
         }
       }
     }
+    STM32_UART_Unlock(rx_lock);
+  }
+  if (need_schedule_rx) {
+    STM32_UART_ScheduleRxRecovery(true);
   }
 
   STM32UARTFrameTx_t* tx = stm32_uart_frame_tx_map[id];
-  if ((tx == NULL) || !tx->tx_busy_ || (huart->hdmatx == NULL)) {
+  if ((tx == NULL) || (huart->hdmatx == NULL)) {
     return;
   }
 
-  // DMA TC 已搬完但 UART TC 未到的窗口里 EN 同样为 0，此时 TCIE 已挂起、
-  // 正常完成路径仍会触发 HandleTxComplete，不能在这里回收状态。
-  if (!STM32_UART_DMA_IsEnabled(huart->hdmatx) &&
+  // 仅当 HAL 已将 TX 状态回收为 READY 且 DMA 已停、TCIE 未挂起时才回收 tx_busy_：
+  // DMA TC 刚完成但 DMA_TX_IRQ 尚未使能 TCIE 的窗口内 gState 仍为 BUSY_TX，
+  // 不能因同串口 RX 误码误清正在正常完成的 TX 状态。
+  const uint32_t tx_lock = STM32_UART_Lock();
+  if (tx->tx_busy_ && (huart->gState == HAL_UART_STATE_READY) &&
+      !STM32_UART_DMA_IsEnabled(huart->hdmatx) &&
       ((huart->Instance->CR1 & USART_CR1_TCIE) == 0U)) {
     tx->tx_busy_ = false;
+    tx->active_buf_ = (uint8_t)(1U - tx->active_buf_);
+    tx->last_error_ = FAILED;
+    if (tx->pending_size_ > 0U) {
+      (void)STM32UARTFrameTx_Flush(tx);
+    }
   }
+  STM32_UART_Unlock(tx_lock);
 }
