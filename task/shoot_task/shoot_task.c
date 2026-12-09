@@ -18,15 +18,15 @@ volatile err_t shoot_status = PENDING;
  * @param argument FreeRTOS 任务参数（未使用）
  *
  * @details 任务执行流程：
- *   1. 使用 main.c 已完成注册并启动的 CAN2 设备
- *   2. 初始化发射电机速度环 PID 参数
+ *   1. 使用 can_device 已注册并启动的 CAN3 摩擦轮与 CAN2 拨弹电机
+ *   2. 初始化发射电机 PID 参数
  *   3. 周期性调用发射控制函数（2ms 周期）
  */
 void shoot_task(void* argument) {
   RM_UNUSED(argument);
 
   LOG_DEBUG("发射任务", "任务开始初始化发射控制");
-  /* CAN2 及发射电机已由 main.c 完成注册和启动。 */
+  /* CAN2/CAN3 及发射机构电机已由 can_device 完成注册和启动。 */
   shoot_status = OK;
 
   /* 初始化发射电机速度环 PID */
