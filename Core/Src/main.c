@@ -33,6 +33,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "bsp_dwt.h"
 #include "bsp_log.h"
 #include "can_device.h"
 /* USER CODE END Includes */
@@ -131,6 +132,7 @@ int main(void)
   MX_USART3_UART_Init();
   MX_USART10_UART_Init();
   /* USER CODE BEGIN 2 */
+  DWT_Init(520U);
   (void)BSPLogInit();
   can_device_Init();
   /* USER CODE END 2 */

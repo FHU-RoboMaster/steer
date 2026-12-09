@@ -10,11 +10,30 @@ extern "C" {
 /**
  * @brief 获取 FDCAN1 共享的 DJI 电机总线对象。
  *
- * 同一物理 CAN 总线（如 FDCAN1 上共用 0x1FF 组的发射机构与云台）必须共用
- * 同一个 dj_motor_bus_t，避免不同模块发送 0x1FF 时互相把对方槽位清零。
+ * 挂载设备：4 台底盘舵向 GM6020（ID 1..4，控制组 0x1FF）+
+ *          云台 YAW GM6020（ID 5，控制组 0x2FF）。
  * @return 已初始化的共享总线指针；未初始化时返回 NULL。
  */
 dj_motor_bus_t* can_device_get_fdcan1_dj_bus(void);
+
+/**
+ * @brief 获取 FDCAN2 共享的 DJI 电机总线对象。
+ *
+ * 挂载设备：4 台底盘驱动 M3508（ID 1..4，控制组 0x200）+
+ *          拨弹 M2006（ID 6，控制组 0x1FF）。
+ * @return 已初始化的共享总线指针；未初始化时返回 NULL。
+ */
+dj_motor_bus_t* can_device_get_fdcan2_dj_bus(void);
+
+/**
+ * @brief 获取 FDCAN3 共享的 DJI 电机总线对象。
+ *
+ * 挂载设备：2 台摩擦轮 M3508（ID 7..8，控制组 0x1FF 槽 2..3）+
+ *          云台 PITCH GM6020（ID 2，控制组 0x1FF 槽 1）。
+ * 同属 0x1FF 控制组的发射机构与云台必须复用该总线实例，避免拼包互相覆盖。
+ * @return 已初始化的共享总线指针；未初始化时返回 NULL。
+ */
+dj_motor_bus_t* can_device_get_fdcan3_dj_bus(void);
 
 /**
  * @brief 完成三路 FDCAN 对象绑定、过滤器配置、设备注册与总线启动。
