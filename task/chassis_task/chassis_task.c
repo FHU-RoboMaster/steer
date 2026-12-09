@@ -18,27 +18,27 @@ volatile err_t chassis_status = PENDING;
  * @param argument FreeRTOS 任务参数（未使用）
  *
  * @details 任务执行流程：
- *   1. 使用 main.c 已完成注册并启动的 CAN2 设备
- *   2. 初始化底盘电机速度环 PID 参数
+ *   1. 使用 can_device 已注册并启动的 CAN1 舵向电机与 CAN2 驱动电机
+ *   2. 初始化底盘驱动速度环与舵向串级 PID 参数
  *   3. 周期性调用底盘控制函数（2ms 周期）
  */
 void chassis_task(void* argument) {
   RM_UNUSED(argument);
 
   LOG_DEBUG("底盘任务", "任务开始初始化底盘控制");
-  /* CAN2 及底盘电机已由 main.c 完成注册和启动。 */
+  /* CAN1/CAN2 及底盘驱动、舵向电机已由 can_device 完成注册和启动。 */
   chassis_status = OK;
 
-  /* 初始化底盘电机速度环 PID */
+  /* 初始化底盘驱动速度环与舵向串级 PID */
   chassis_speed_pid_init();
-  LOG_INFO("底盘任务", "底盘速度环 PID 已初始化");
+  LOG_INFO("底盘任务", "底盘驱动与舵向 PID 已初始化");
 
-  /* 主控制循环 */
+  /* 主控制循环（固定 2ms = 500Hz 控制周期，消除任务执行耗时带来的周期抖动） */
+  TickType_t last_wake = xTaskGetTickCount();
   while (1) {
     /* 执行底盘模式控制（根据遥控器状态） */
     Chassis_Mode();
 
-    /* 2ms 控制周期 */
-    vTaskDelay(pdMS_TO_TICKS(2U));
+    vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(2U));
   }
 }
