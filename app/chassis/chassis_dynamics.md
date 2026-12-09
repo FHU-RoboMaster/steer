@@ -1,45 +1,43 @@
 # chassis_dynamics
 
-底盘动力学模块:麦克纳姆轮**运动学逆解** + 基于姿态角的**重力前馈补偿**.把底盘目标速度转换为四轮速度,并在底盘倾斜时提前补偿重力矩.
+底盘运动学与动力学模块：实现四轮组舵轮**刚体运动学逆解**、**等比例速度限幅**、**`±90°` 劣弧优化**、**三次余弦 $\cos^3(e)$ 降速**及**姿态重力前馈补偿**，与硬件电机驱动和遥控协议解耦。
 
-## 物理参数
+## 物理与几何参数
 
 | 参数 | 值 | 说明 |
 | --- | --- | --- |
-| `G` | 20.0f | 车重,用于计算重力补偿力矩 |
-| `R` | 0.076f | 麦轮有效半径 (m) |
-| `K` | 1000.0f | 力→电机输出的转换系数 |
+| `CHASSIS_DYNAMICS_WHEEL_RADIUS_M` | `0.0525f` | 舵轮有效半径 `r = 52.5 mm` |
+| `CHASSIS_DYNAMICS_WHEELBASE_M` | `0.3171285f` | 前后轴距 `L = 317.1285 mm` |
+| `CHASSIS_DYNAMICS_TRACK_WIDTH_M` | `0.3171285f` | 左右轮距 `W = 317.1285 mm` |
+| `CHASSIS_DYNAMICS_CMD_DEADZONE_RPM` | `20.0f` | 底盘整体速度指令死区 (RPM) |
+| `CHASSIS_DYNAMICS_WHEEL_DEADZONE_RPM` | `20.0f` | 单轮停转与锁角死区 (RPM) |
 
-## 常用功能
+## 常用接口
 
-### 麦轮运动学逆解
+### 1. 四轮组舵轮运动学逆解
 
 ```c
 #include "chassis_dynamics.h"
 
-float wheel_speed[CHASSIS_DYNAMICS_WHEEL_COUNT];
-chassis_dynamics_inverse(vx, vy, wz, wheel_speed);
-/* wheel_speed[i] 依次为 [FL, FR, RL, RR] = [4, 3, 2, 1] 号电机的目标速度 */
+float kinematic_deg[CHASSIS_DYNAMICS_WHEEL_COUNT];
+float kinematic_rpm[CHASSIS_DYNAMICS_WHEEL_COUNT];
+chassis_dynamics_swerve_inverse(vx, vy, wz, max_wheel_rpm, hold_deg,
+                                kinematic_deg, kinematic_rpm);
 ```
 
-坐标系约定:`+X` 前、`+Y` 左、`+Z` 上;`wz > 0` 为从上往下看顺时针.逆解系数 `s = √2/2`,四轮为 vx/vy/wz 的线性组合.
+- **坐标系**：`+X` 前 (`0°`)、`+Y` 左 (`90°`)、`+Z` 上、`+wz` 俯视顺时针旋转。
+- **轮位顺序**：固定顺时针 `[0]=FL(ID1), [1]=FR(ID2), [2]=RR(ID3), [3]=RL(ID4)`。
+- **刚体合成公式**：$v_{ix} = v_x + \omega_z r_{iy}$，$v_{iy} = v_y - \omega_z r_{ix}$，$v_i = \sqrt{v_{ix}^2 + v_{iy}^2}$，$\alpha_i = \operatorname{atan2}(v_{iy}, v_{ix})$。
 
-### 姿态前馈补偿
+### 2. 单轮劣弧优化与三次余弦降速
 
 ```c
-/* 由 IMU 姿态处理周期性更新姿态 */
-chassis_dynamics_set_attitude(yaw, pitch, roll, motor_yaw, motor_pitch);
-
-float ff[CHASSIS_DYNAMICS_WHEEL_COUNT];
-chassis_dynamics_feedforward(ff);
-/* ff[i] 叠加到对应轮的 PID 电流输出上 */
+float target_deg, error_deg, drive_rpm;
+chassis_dynamics_swerve_optimize_wheel(current_deg, prev_target_deg,
+                                       kinematic_deg[i], kinematic_rpm[i],
+                                       &target_deg, &error_deg, &drive_rpm);
 ```
 
-补偿原理:实际俯仰角 = 测量值 − 机械俯仰偏移;按横滚/俯仰的 `sin` 分量计算重力落在各轮上的力矩(系数 `√2·R·K`),倾斜越明显补偿越大.
-
-## 注意事项
-
-- 输出数组顺序**固定**为 `[FL, FR, RL, RR] = [4, 3, 2, 1]` 号电机,与 `chassis_control_dr16` 的电机索引一致.
-- 逆解输出的是「运动学正方向」,**不等同于电机机械正转方向**;电机正反转由 `chassis_control.c` 的 `reversed` 参数统一处理.
-- `set_attitude()` 的 yaw 与 motor_yaw 参数当前未使用,仅为保留接口.
-- 当前 `chassis_control.c` 仅包含了本模块头文件,**函数尚未被调用**(控制层暂用内联解算);接入时把 `Chassis_Mode()` 的解算替换为本模块接口即可.
+- **死区锁角**：`desired_rpm < 20 RPM` 时保持 `prev_target_deg` 不变，驱动轮速置 `0`。
+- **`±90°` 劣弧优化**：舵角最短路径误差超过 `±90°` 时，目标舵角旋转 `180°` 并翻转驱动轮方向。
+- **三次余弦降速**：驱动转速乘以 $\max(0, \cos e)^3$，在大角度偏差（`45°~90°`）时显著抑制转向侧滑拖拽。
